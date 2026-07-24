@@ -86,6 +86,44 @@ def test_settings_use_official_flyai_endpoint(monkeypatch):
     assert settings.search_timeout_seconds == 60
 
 
+def test_settings_allow_official_cli_experience_mode_without_api_key(monkeypatch):
+    monkeypatch.delenv("FLYAI_API_KEY", raising=False)
+    monkeypatch.delenv("FLIGHT_PROVIDER_MODE", raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.provider_mode == "official_cli"
+    assert settings.flyai_api_key is None
+
+
+def test_settings_accept_direct_mcp_mode_with_formal_key(monkeypatch):
+    monkeypatch.setenv("FLYAI_API_KEY", "formal-test-key")
+    monkeypatch.setenv("FLIGHT_PROVIDER_MODE", "direct_mcp")
+
+    settings = Settings.from_env()
+
+    assert settings.provider_mode == "direct_mcp"
+    assert settings.flyai_api_key.get_secret_value() == "formal-test-key"
+
+
+def test_settings_reject_direct_mcp_mode_without_formal_key(monkeypatch):
+    monkeypatch.delenv("FLYAI_API_KEY", raising=False)
+    monkeypatch.setenv("FLIGHT_PROVIDER_MODE", "direct_mcp")
+
+    with pytest.raises(RuntimeError, match="FLYAI_API_KEY is required"):
+        Settings.from_env()
+
+
+def test_settings_reject_unknown_provider_mode(monkeypatch):
+    monkeypatch.setenv("FLIGHT_PROVIDER_MODE", "scraper")
+
+    with pytest.raises(
+        RuntimeError,
+        match="FLIGHT_PROVIDER_MODE must be direct_mcp or official_cli",
+    ):
+        Settings.from_env()
+
+
 @pytest.mark.asyncio
 async def test_mcp_search_maps_arguments_and_normalizes_full_response(monkeypatch):
     provider = FlyAIMcpProvider(make_settings())
