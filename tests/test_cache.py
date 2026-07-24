@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import aiosqlite
 import pytest
 
 from flight_deals_mcp.storage.cache import SearchCache
@@ -24,9 +25,8 @@ async def test_initialize_can_run_repeatedly(tmp_path):
 
 @pytest.mark.asyncio
 async def test_put_and_get_raw_snapshot(tmp_path):
-    """写入后可读回原始请求和结果 JSON。"""
+    """首次写入会初始化数据库，并可读回原始请求和结果 JSON。"""
     cache = SearchCache(tmp_path / "cache.db")
-    await cache.initialize()
 
     await cache.put_raw("search-1", '{"origin":"PEK"}', '{"items":[1]}')
 
@@ -124,3 +124,83 @@ async def test_concurrent_writes_complete_without_database_locked(tmp_path):
     )
 
     assert await cache.get_raw("search-15") == ('{"origin":"PEK"}', '{"items":[15]}')
+
+
+@pytest.mark.asyncio
+async def test_concurrent_initialize_and_first_put_do_not_race_table_creation(tmp_path, monkeypatch):
+    """同一新实例初始化与首次写入并发时，写入会等待表初始化完成。"""
+    cache = SearchCache(tmp_path / "cache.db")
+    original_initialize = cache.initialize
+    initialize_entered = asyncio.Event()
+    release_initialize = asyncio.Event()
+
+    async def delayed_initialize():
+        initialize_entered.set()
+        await release_initialize.wait()
+        await original_initialize()
+
+    monkeypatch.setattr(cache, "initialize", delayed_initialize)
+    initialize_task = asyncio.create_task(cache.initialize())
+    await initialize_entered.wait()
+    put_task = asyncio.create_task(cache.put_raw("search-1", "{}", "{}"))
+    await asyncio.sleep(0)
+    release_initialize.set()
+
+    await asyncio.gather(initialize_task, put_task)
+
+    assert await cache.get_raw("search-1") == ("{}", "{}")
+
+
+@pytest.mark.asyncio
+async def test_two_cache_instances_write_same_database_without_locked_error(tmp_path):
+    """两个独立缓存实例并发写同一数据库时，结果可读且不暴露锁错误。"""
+    path = tmp_path / "cache.db"
+    first_cache = SearchCache(path)
+    second_cache = SearchCache(path)
+
+    await asyncio.gather(
+        first_cache.put_raw("first", '{"source":1}', '{"items":[1]}'),
+        second_cache.put_raw("second", '{"source":2}', '{"items":[2]}'),
+        first_cache.put_raw("shared", '{"source":"first"}', '{"items":[1]}'),
+        second_cache.put_raw("shared", '{"source":"second"}', '{"items":[2]}'),
+    )
+
+    assert await first_cache.get_raw("first") == ('{"source":1}', '{"items":[1]}')
+    assert await second_cache.get_raw("second") == ('{"source":2}', '{"items":[2]}')
+    assert await first_cache.get_raw("shared") in {
+        ('{"source":"first"}', '{"items":[1]}'),
+        ('{"source":"second"}', '{"items":[2]}'),
+    }
+
+
+@pytest.mark.asyncio
+async def test_put_rejects_naive_created_at(tmp_path):
+    """拒绝未带时区的创建时间，避免本地时区歧义。"""
+    cache = SearchCache(tmp_path / "cache.db")
+    naive_time = datetime(2026, 7, 24, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+
+    with pytest.raises(ValueError, match="带时区"):
+        await cache.put_raw("search-1", "{}", "{}", created_at=naive_time)
+
+
+@pytest.mark.asyncio
+async def test_put_and_get_preserve_invalid_json_verbatim(tmp_path):
+    """缓存不解析 JSON，任意原文均按原样往返。"""
+    cache = SearchCache(tmp_path / "cache.db")
+    request_json = "{not valid json"
+    result_json = "not-json\nwith trailing data"
+
+    await cache.put_raw("search-1", request_json, result_json)
+
+    assert await cache.get_raw("search-1") == (request_json, result_json)
+
+
+@pytest.mark.asyncio
+async def test_corrupt_sqlite_file_raises_database_error(tmp_path):
+    """损坏的 SQLite 文件错误向上传递，不能被缓存悄悄吞掉。"""
+    path = tmp_path / "cache.db"
+    path.write_bytes(b"this is not a SQLite database")
+    cache = SearchCache(path)
+
+    with pytest.raises(aiosqlite.DatabaseError):
+        await cache.initialize()

@@ -16,13 +16,19 @@ class SearchCache:
         """使用给定 SQLite 文件创建缓存，默认有效期为 300 秒。"""
         self.path = Path(path)
         self.ttl = timedelta(seconds=ttl_seconds)
-        self._initialize_lock = asyncio.Lock()
+        self._initialized = False
+        self._init_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         """创建可重复初始化的搜索快照表。"""
+        if self._initialized:
+            return
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        async with self._initialize_lock, aiosqlite.connect(self.path, timeout=5.0) as db:
+        async with self._init_lock, aiosqlite.connect(self.path, timeout=5.0) as db:
+            if self._initialized:
+                return
             await self._configure_connection(db)
             await db.execute("BEGIN IMMEDIATE")
             try:
@@ -41,6 +47,7 @@ class SearchCache:
                 raise
             else:
                 await db.commit()
+                self._initialized = True
 
     async def put_raw(
         self,
@@ -52,6 +59,7 @@ class SearchCache:
     ) -> None:
         """原样保存请求和结果 JSON，并覆盖同一 search_id 的旧快照。"""
         created_at_epoch = self._to_utc_epoch(created_at or datetime.now(UTC))
+        await self.initialize()
         async with self._write_lock, aiosqlite.connect(self.path, timeout=5.0) as db:
             await self._configure_connection(db)
             await db.execute("BEGIN IMMEDIATE")
@@ -80,6 +88,7 @@ class SearchCache:
         allow_expired: bool = False,
     ) -> tuple[str, str] | None:
         """取得请求与结果 JSON；除非允许，否则不返回已过期快照。"""
+        await self.initialize()
         async with aiosqlite.connect(self.path, timeout=5.0) as db:
             await self._configure_connection(db)
             cursor = await db.execute(
