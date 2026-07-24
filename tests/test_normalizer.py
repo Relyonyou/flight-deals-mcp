@@ -28,6 +28,24 @@ def load_success_payload() -> dict:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
+def add_connected_second_segment(payload: dict) -> None:
+    """向成功 fixture 添加一段时间和城市均连续的后续航段。"""
+    second_segment = deepcopy(payload["data"]["itemList"][0]["journeys"][0]["segments"][0])
+    second_segment.update(
+        {
+            "depCityCode": "HGH",
+            "depCityName": "杭州",
+            "depDateTime": "2026-08-12 10:00:00",
+            "arrCityCode": "CAN",
+            "arrCityName": "广州",
+            "arrStationCode": "CAN",
+            "arrDateTime": "2026-08-12 12:20:00",
+            "marketingTransportNo": "JD9999",
+        }
+    )
+    payload["data"]["itemList"][0]["journeys"][0]["segments"].append(second_segment)
+
+
 def test_normalize_flyai_direct_offer():
     options = normalize_flyai(load_success_payload(), QUERY, observed_at=AWARE_TIME)
 
@@ -99,20 +117,7 @@ def test_normalize_flyai_rejects_segment_missing_required_field():
 
 def test_normalize_flyai_flattens_multiple_segments():
     payload = load_success_payload()
-    second_segment = deepcopy(payload["data"]["itemList"][0]["journeys"][0]["segments"][0])
-    second_segment.update(
-        {
-            "depCityCode": "HGH",
-            "depCityName": "杭州",
-            "depDateTime": "2026-08-12 10:00:00",
-            "arrCityCode": "CAN",
-            "arrCityName": "广州",
-            "arrStationCode": "CAN",
-            "arrDateTime": "2026-08-12 12:20:00",
-            "marketingTransportNo": "JD9999",
-        }
-    )
-    payload["data"]["itemList"][0]["journeys"][0]["segments"].append(second_segment)
+    add_connected_second_segment(payload)
     query = QUERY.model_copy(update={"destination_city": "广州"})
 
     options = normalize_flyai(payload, query, observed_at=AWARE_TIME)
@@ -121,14 +126,71 @@ def test_normalize_flyai_flattens_multiple_segments():
     assert options[0].ticketed_destination == "广州"
 
 
-def test_normalize_flyai_uses_same_option_id_for_equivalent_price_formats():
-    integer_price_payload = load_success_payload()
-    integer_price_payload["data"]["itemList"][0]["ticketPrice"] = "350"
+@pytest.mark.parametrize("price", ["350", "350.0", "350.00"])
+def test_normalize_flyai_uses_same_option_id_for_equivalent_price_formats(price: str):
+    equivalent_price_payload = load_success_payload()
+    equivalent_price_payload["data"]["itemList"][0]["ticketPrice"] = price
 
     decimal_price_option = normalize_flyai(load_success_payload(), QUERY, observed_at=AWARE_TIME)[0]
-    integer_price_option = normalize_flyai(integer_price_payload, QUERY, observed_at=AWARE_TIME)[0]
+    equivalent_price_option = normalize_flyai(
+        equivalent_price_payload, QUERY, observed_at=AWARE_TIME
+    )[0]
 
-    assert integer_price_option.option_id == decimal_price_option.option_id
+    assert equivalent_price_option.option_id == decimal_price_option.option_id
+
+
+def test_normalize_flyai_rejects_price_with_more_than_two_decimal_places():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["ticketPrice"] = "350.004"
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*ticketPrice"):
+        normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_first_segment_origin_mismatch():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][0]["depCityName"] = "上海"
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*origin city"):
+        normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_last_segment_destination_mismatch():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][0]["arrCityName"] = "广州"
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*destination city"):
+        normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_disconnected_segments():
+    payload = load_success_payload()
+    add_connected_second_segment(payload)
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][1]["depCityName"] = "上海"
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*not connected"):
+        normalize_flyai(payload, QUERY.model_copy(update={"destination_city": "广州"}))
+
+
+def test_normalize_flyai_rejects_segment_with_inverted_times():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][0]["arrDateTime"] = (
+        "2026-08-12 07:00:00"
+    )
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*arrival"):
+        normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_next_segment_departing_before_previous_arrival():
+    payload = load_success_payload()
+    add_connected_second_segment(payload)
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][1]["depDateTime"] = (
+        "2026-08-12 08:00:00"
+    )
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*before previous arrival"):
+        normalize_flyai(payload, QUERY.model_copy(update={"destination_city": "广州"}))
 
 
 def test_normalize_flyai_rejects_naive_observed_at_even_with_no_results():

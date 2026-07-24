@@ -76,7 +76,10 @@ def _parse_price(value: object) -> Decimal:
         raise _payload_error("ticketPrice must be a decimal number") from error
     if not price.is_finite():
         raise _payload_error("ticketPrice must be finite")
-    return price
+    price_in_cents = price.quantize(_CENT)
+    if price != price_in_cents:
+        raise _payload_error("ticketPrice must not have more than two decimal places")
+    return price_in_cents
 
 
 def _parse_duration(value: object) -> int:
@@ -163,6 +166,28 @@ def _segments_from_item(item: dict) -> list[FlightSegment]:
     return segments
 
 
+def _validate_official_segment_chain(
+    segments: list[FlightSegment], query: FlightSearchQuery
+) -> None:
+    """校验官方报价的航段链与查询起终点、城市和时间均连续。"""
+    # 官方联程应完整表达同一趟搜索：错配不能作为可售官方报价返回给后续比较逻辑。
+    if segments[0].origin_city != query.origin_city:
+        raise _payload_error("first segment origin city does not match query")
+    if segments[-1].destination_city != query.destination_city:
+        raise _payload_error("last segment destination city does not match query")
+
+    for index, segment in enumerate(segments):
+        if segment.arrival_at <= segment.departure_at:
+            raise _payload_error(f"segment {index} arrival must be after departure")
+        if index == 0:
+            continue
+        previous_segment = segments[index - 1]
+        if previous_segment.destination_city != segment.origin_city:
+            raise _payload_error(f"segment {index} is not connected to previous segment")
+        if segment.departure_at < previous_segment.arrival_at:
+            raise _payload_error(f"segment {index} departs before previous arrival")
+
+
 def _option_id(segments: list[FlightSegment], price: Decimal) -> str:
     """基于航段身份和以分规范化后的价格生成稳定报价标识。"""
     identity = "|".join(
@@ -194,6 +219,7 @@ def normalize_flyai(
             price = _parse_price(item.get("ticketPrice"))
             duration = _parse_duration(item.get("totalDuration"))
             purchase_url = _parse_purchase_url(item.get("jumpUrl"))
+            _validate_official_segment_chain(segments, query)
             options.append(
                 FlightOption(
                     option_id=_option_id(segments, price),
