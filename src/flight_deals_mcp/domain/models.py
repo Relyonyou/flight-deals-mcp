@@ -1,0 +1,101 @@
+"""航班搜索与报价的 provider-independent 领域模型。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from enum import StrEnum
+
+from pydantic import BaseModel, Field, HttpUrl, field_validator
+
+
+class StrategyType(StrEnum):
+    """报价所采用的节省策略类型。"""
+
+    OFFICIAL = "official"
+    DATE_FLEX = "date_flex"
+    SAME_CITY_AIRPORT = "same_city_airport"
+    SELF_TRANSFER = "self_transfer"
+    HIDDEN_CITY = "hidden_city"
+
+
+class RiskPreference(StrEnum):
+    """用户对行程风险的接受偏好。"""
+
+    CONSERVATIVE = "conservative"
+    BALANCED = "balanced"
+    EXPLORATORY = "exploratory"
+
+
+class RiskLevel(StrEnum):
+    """航班方案本身的风险等级。"""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class FlightSearchQuery(BaseModel):
+    """供数据源检索使用的已展开单次航班查询。"""
+
+    origin_city: str
+    destination_city: str
+    departure_date: date
+    transfer_city: str | None = None
+    direct_only: bool = False
+
+
+class SearchRequest(BaseModel):
+    """用户提交的航班搜索请求。"""
+
+    origin_city: str = Field(min_length=1)
+    destination_city: str = Field(min_length=1)
+    departure_date: date
+    date_flex_days: int = Field(default=0, ge=0, le=1)
+    checked_baggage: bool = False
+    max_duration_hours: int = Field(default=12, ge=1, le=36)
+    risk_preference: RiskPreference = RiskPreference.CONSERVATIVE
+
+
+class FlightSegment(BaseModel):
+    """一段由单一承运航班完成的行程。"""
+
+    origin_city: str
+    origin_airport: str
+    destination_city: str
+    destination_airport: str
+    departure_at: datetime
+    arrival_at: datetime
+    airline: str
+    flight_number: str
+    cabin: str
+
+
+class FlightOption(BaseModel):
+    """可供用户比较和购买的标准化航班方案。"""
+
+    option_id: str
+    strategy_type: StrategyType
+    true_destination: str
+    ticketed_destination: str
+    segments: list[FlightSegment]
+    ticket_count: int = 1
+    total_price_cny: Decimal
+    baseline_savings_cny: Decimal | None = None
+    total_duration_minutes: int
+    requires_airport_change: bool = False
+    checked_baggage_compatible: bool = True
+    risk_level: RiskLevel = RiskLevel.LOW
+    risk_reasons: list[str] = Field(default_factory=list)
+    purchase_links: list[HttpUrl]
+    source: str = "flyai"
+    observed_at: datetime
+    score: Decimal | None = None
+
+    @field_validator("purchase_links")
+    @classmethod
+    def require_https_links(cls, links: list[HttpUrl]) -> list[HttpUrl]:
+        """确保购买入口只使用 HTTPS，避免向 AI 输出不安全链接。"""
+        if any(link.scheme != "https" for link in links):
+            raise ValueError("purchase links must use https")
+        return links

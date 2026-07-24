@@ -1,0 +1,38 @@
+{
+  "status": 0,
+  "message": "success",
+  "data": {
+    "itemList": [
+      {
+        "ticketPrice": "350.00",
+        "totalDuration": "120",
+        "jumpUrl": "https://a.feizhu.com/example",
+        "journeys": [
+          {
+            "journeyType": "直达",
+            "totalDuration": "120",
+            "transferDuration": "",
+            "segments": [
+              {
+                "depCityCode": "BJS",
+                "depCityName": "北京",
+                "depStationCode": "PKX",
+                "depStationName": "大兴国际机场",
+                "depDateTime": "2026-08-12 07:25:00",
+                "arrCityCode": "HGH",
+                "arrCityName": "杭州",
+                "arrStationCode": "HGH",
+                "arrStationName": "萧山国际机场",
+                "arrDateTime": "2026-08-12 09:25:00",
+                "marketingTransportName": "首都航空",
+                "marketingTransportNo": "JD5908",
+                "seatClassName": "经济舱",
+                "duration": "120"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
