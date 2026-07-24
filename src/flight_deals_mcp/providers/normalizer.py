@@ -76,7 +76,10 @@ def _parse_price(value: object) -> Decimal:
         raise _payload_error("ticketPrice must be a decimal number") from error
     if not price.is_finite():
         raise _payload_error("ticketPrice must be finite")
-    price_in_cents = price.quantize(_CENT)
+    try:
+        price_in_cents = price.quantize(_CENT)
+    except InvalidOperation as error:
+        raise _payload_error("ticketPrice cannot be represented in cents") from error
     if price != price_in_cents:
         raise _payload_error("ticketPrice must not have more than two decimal places")
     return price_in_cents
@@ -168,14 +171,19 @@ def _segments_from_item(item: dict) -> list[FlightSegment]:
 
 def _validate_official_segment_chain(
     segments: list[FlightSegment], query: FlightSearchQuery
-) -> None:
-    """校验官方报价的航段链与查询起终点、城市和时间均连续。"""
+) -> bool:
+    """校验官方报价航段链，并返回是否需要同城换机场。"""
     # 官方联程应完整表达同一趟搜索：错配不能作为可售官方报价返回给后续比较逻辑。
     if segments[0].origin_city != query.origin_city:
         raise _payload_error("first segment origin city does not match query")
     if segments[-1].destination_city != query.destination_city:
         raise _payload_error("last segment destination city does not match query")
+    if segments[0].departure_at.date() != query.departure_date:
+        raise _payload_error("first segment departure date does not match query")
+    if query.direct_only and len(segments) != 1:
+        raise _payload_error("direct_only query must have exactly one segment")
 
+    requires_airport_change = False
     for index, segment in enumerate(segments):
         if segment.arrival_at <= segment.departure_at:
             raise _payload_error(f"segment {index} arrival must be after departure")
@@ -184,8 +192,12 @@ def _validate_official_segment_chain(
         previous_segment = segments[index - 1]
         if previous_segment.destination_city != segment.origin_city:
             raise _payload_error(f"segment {index} is not connected to previous segment")
+        # 城市连续但机场不同仍是可售联程；显式标记后由后续风险与行李逻辑决策。
+        if previous_segment.destination_airport != segment.origin_airport:
+            requires_airport_change = True
         if segment.departure_at < previous_segment.arrival_at:
             raise _payload_error(f"segment {index} departs before previous arrival")
+    return requires_airport_change
 
 
 def _option_id(segments: list[FlightSegment], price: Decimal) -> str:
@@ -219,7 +231,7 @@ def normalize_flyai(
             price = _parse_price(item.get("ticketPrice"))
             duration = _parse_duration(item.get("totalDuration"))
             purchase_url = _parse_purchase_url(item.get("jumpUrl"))
-            _validate_official_segment_chain(segments, query)
+            requires_airport_change = _validate_official_segment_chain(segments, query)
             options.append(
                 FlightOption(
                     option_id=_option_id(segments, price),
@@ -229,6 +241,7 @@ def normalize_flyai(
                     segments=segments,
                     total_price_cny=price,
                     total_duration_minutes=duration,
+                    requires_airport_change=requires_airport_change,
                     purchase_links=[purchase_url],
                     observed_at=observed_at,
                 )

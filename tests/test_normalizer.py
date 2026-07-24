@@ -35,6 +35,7 @@ def add_connected_second_segment(payload: dict) -> None:
         {
             "depCityCode": "HGH",
             "depCityName": "杭州",
+            "depStationCode": "HGH",
             "depDateTime": "2026-08-12 10:00:00",
             "arrCityCode": "CAN",
             "arrCityName": "广州",
@@ -124,6 +125,7 @@ def test_normalize_flyai_flattens_multiple_segments():
 
     assert [segment.flight_number for segment in options[0].segments] == ["JD5908", "JD9999"]
     assert options[0].ticketed_destination == "广州"
+    assert options[0].requires_airport_change is False
 
 
 @pytest.mark.parametrize("price", ["350", "350.0", "350.00"])
@@ -145,6 +147,52 @@ def test_normalize_flyai_rejects_price_with_more_than_two_decimal_places():
 
     with pytest.raises(ValueError, match="FlyAI payload invalid.*ticketPrice"):
         normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_extreme_finite_price_with_provider_context():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["ticketPrice"] = f"{'9' * 100}.00"
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*ticketPrice"):
+        normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_first_segment_on_a_different_local_date():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][0]["depDateTime"] = (
+        "2026-08-13 07:25:00"
+    )
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][0]["arrDateTime"] = (
+        "2026-08-13 09:25:00"
+    )
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*departure date"):
+        normalize_flyai(payload, QUERY)
+
+
+def test_normalize_flyai_rejects_multiple_segments_when_direct_only():
+    payload = load_success_payload()
+    add_connected_second_segment(payload)
+    direct_query = QUERY.model_copy(update={"destination_city": "广州", "direct_only": True})
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*direct_only"):
+        normalize_flyai(payload, direct_query)
+
+
+def test_normalize_flyai_marks_same_city_airport_change():
+    payload = load_success_payload()
+    add_connected_second_segment(payload)
+    payload["data"]["itemList"][0]["journeys"][0]["segments"][1]["depStationCode"] = (
+        "HGH-T2"
+    )
+
+    option = normalize_flyai(
+        payload,
+        QUERY.model_copy(update={"destination_city": "广州"}),
+        observed_at=AWARE_TIME,
+    )[0]
+
+    assert option.requires_airport_change is True
 
 
 def test_normalize_flyai_rejects_first_segment_origin_mismatch():
