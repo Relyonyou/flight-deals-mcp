@@ -1,8 +1,10 @@
 import json
+import logging
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -23,12 +25,52 @@ def load_success_payload() -> dict:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
-def make_settings(*, timeout: int = 60) -> Settings:
+def make_settings(
+    *,
+    timeout: int = 60,
+    url: str = "https://flyai.open.fliggy.com/mcp",
+) -> Settings:
     """构造不依赖环境变量的正式端点设置。"""
     return Settings(
-        flyai_mcp_url="https://flyai.open.fliggy.com/mcp",
+        flyai_mcp_url=url,
         flyai_api_key=SecretStr("formal-test-key"),
         search_timeout_seconds=timeout,
+    )
+
+
+def install_fake_mcp_result(monkeypatch, result) -> None:
+    """仅替换 MCP 网络边界，并让真实 provider 解析指定 SDK 结果。"""
+
+    class FakeHttpContext:
+        async def __aenter__(self):
+            return "read-stream", "write-stream", None
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+    class FakeSession:
+        def __init__(self, *args):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def initialize(self):
+            pass
+
+        async def call_tool(self, name, arguments):
+            return result
+
+    monkeypatch.setattr(
+        "flight_deals_mcp.providers.flyai_mcp.streamable_http_client",
+        lambda *args, **kwargs: FakeHttpContext(),
+    )
+    monkeypatch.setattr(
+        "flight_deals_mcp.providers.flyai_mcp.ClientSession",
+        FakeSession,
     )
 
 
@@ -101,7 +143,7 @@ async def test_mcp_maps_route_constraints(monkeypatch, query, expected):
 
 @pytest.mark.asyncio
 async def test_mcp_call_uses_only_standard_bearer_authorization(monkeypatch):
-    provider = FlyAIMcpProvider(make_settings())
+    provider = FlyAIMcpProvider(make_settings(timeout=37))
     connection = {}
 
     class FakeHttpContext:
@@ -114,6 +156,8 @@ async def test_mcp_call_uses_only_standard_bearer_authorization(monkeypatch):
     def fake_http_client(url, *, http_client):
         connection["url"] = url
         connection["authorization"] = http_client.headers["Authorization"]
+        connection["timeout"] = http_client.timeout
+        connection["client"] = http_client
         connection["private_headers"] = {
             name: value
             for name, value in http_client.headers.items()
@@ -138,6 +182,7 @@ async def test_mcp_call_uses_only_standard_bearer_authorization(monkeypatch):
             connection["tool"] = (name, arguments)
             return SimpleNamespace(
                 isError=False,
+                structuredContent=None,
                 content=[SimpleNamespace(text=json.dumps(load_success_payload()))],
             )
 
@@ -153,56 +198,146 @@ async def test_mcp_call_uses_only_standard_bearer_authorization(monkeypatch):
     payload = await provider._call("search_flight", {"origin": "北京"})
 
     assert payload == load_success_payload()
-    assert connection == {
-        "url": "https://flyai.open.fliggy.com/mcp",
-        "authorization": "Bearer formal-test-key",
-        "private_headers": {},
-        "streams": ("read-stream", "write-stream"),
-        "initialized": True,
-        "tool": ("search_flight", {"origin": "北京"}),
-    }
+    assert connection["url"] == "https://flyai.open.fliggy.com/mcp"
+    assert connection["authorization"] == "Bearer formal-test-key"
+    assert connection["private_headers"] == {}
+    assert connection["timeout"] == httpx.Timeout(37)
+    assert connection["client"].is_closed is True
+    assert connection["streams"] == ("read-stream", "write-stream")
+    assert connection["initialized"] is True
+    assert connection["tool"] == ("search_flight", {"origin": "北京"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://flyai.open.fliggy.com/mcp",
+        "https://evil.example/mcp",
+        "https://flyai.open.fliggy.com/other",
+        "https://flyai.open.fliggy.com:443/mcp",
+        "https://flyai.open.fliggy.com/mcp?key=value",
+        "https://flyai.open.fliggy.com/mcp//",
+    ],
+)
+async def test_mcp_rejects_non_official_endpoint_before_creating_auth_client(
+    monkeypatch,
+    url,
+):
+    provider = FlyAIMcpProvider(make_settings(url=url))
+    clients_created = 0
+
+    class ForbiddenAuthorizedClient:
+        def __init__(self, *args, **kwargs):
+            nonlocal clients_created
+            clients_created += 1
+
+    monkeypatch.setattr(
+        "flight_deals_mcp.providers.flyai_mcp.httpx.AsyncClient",
+        ForbiddenAuthorizedClient,
+    )
+
+    with pytest.raises(ValueError, match="official FlyAI MCP endpoint"):
+        await provider._call("search_flight", {})
+
+    assert clients_created == 0
+
+
+@pytest.mark.asyncio
+async def test_mcp_allows_single_trailing_slash_on_official_endpoint(monkeypatch):
+    provider = FlyAIMcpProvider(
+        make_settings(url="https://flyai.open.fliggy.com/mcp/")
+    )
+    result = SimpleNamespace(
+        isError=False,
+        structuredContent=load_success_payload(),
+        content=[],
+    )
+    install_fake_mcp_result(monkeypatch, result)
+
+    payload = await provider._call("search_flight", {})
+
+    assert payload == load_success_payload()
+
+
+@pytest.mark.asyncio
+async def test_mcp_accepts_structured_content(monkeypatch):
+    provider = FlyAIMcpProvider(make_settings())
+    result = SimpleNamespace(
+        isError=False,
+        structuredContent=load_success_payload(),
+        content=[],
+    )
+    install_fake_mcp_result(monkeypatch, result)
+
+    payload = await provider._call("search_flight", {})
+
+    assert payload == load_success_payload()
+
+
+@pytest.mark.asyncio
+async def test_mcp_scans_later_text_content(monkeypatch):
+    provider = FlyAIMcpProvider(make_settings())
+    result = SimpleNamespace(
+        isError=False,
+        structuredContent=None,
+        content=[
+            SimpleNamespace(),
+            SimpleNamespace(text=json.dumps(load_success_payload())),
+        ],
+    )
+    install_fake_mcp_result(monkeypatch, result)
+
+    payload = await provider._call("search_flight", {})
+
+    assert payload == load_success_payload()
+
+
+@pytest.mark.asyncio
+async def test_mcp_accepts_duplicate_equal_payloads(monkeypatch):
+    provider = FlyAIMcpProvider(make_settings())
+    result = SimpleNamespace(
+        isError=False,
+        structuredContent=load_success_payload(),
+        content=[
+            SimpleNamespace(text=json.dumps(load_success_payload())),
+        ],
+    )
+    install_fake_mcp_result(monkeypatch, result)
+
+    payload = await provider._call("search_flight", {})
+
+    assert payload == load_success_payload()
+
+
+@pytest.mark.asyncio
+async def test_mcp_rejects_conflicting_payloads(monkeypatch):
+    provider = FlyAIMcpProvider(make_settings())
+    failure = {"status": 429, "message": "rate limited", "data": {"itemList": []}}
+    result = SimpleNamespace(
+        isError=False,
+        structuredContent=load_success_payload(),
+        content=[SimpleNamespace(text=json.dumps(failure))],
+    )
+    install_fake_mcp_result(monkeypatch, result)
+
+    with pytest.raises(RuntimeError, match="conflicting JSON payloads"):
+        await provider._call("search_flight", {})
 
 
 @pytest.mark.asyncio
 async def test_mcp_rejects_invalid_json_text(monkeypatch):
     provider = FlyAIMcpProvider(make_settings())
-
-    class FakeHttpContext:
-        async def __aenter__(self):
-            return "read-stream", "write-stream", None
-
-        async def __aexit__(self, exc_type, exc, traceback):
-            return False
-
-    class FakeSession:
-        def __init__(self, *args):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, traceback):
-            return False
-
-        async def initialize(self):
-            pass
-
-        async def call_tool(self, name, arguments):
-            return SimpleNamespace(
-                isError=False,
-                content=[SimpleNamespace(text="not-json")],
-            )
-
-    monkeypatch.setattr(
-        "flight_deals_mcp.providers.flyai_mcp.streamable_http_client",
-        lambda *args, **kwargs: FakeHttpContext(),
-    )
-    monkeypatch.setattr(
-        "flight_deals_mcp.providers.flyai_mcp.ClientSession",
-        FakeSession,
+    install_fake_mcp_result(
+        monkeypatch,
+        SimpleNamespace(
+            isError=False,
+            structuredContent=None,
+            content=[SimpleNamespace(text="not-json"), SimpleNamespace()],
+        ),
     )
 
-    with pytest.raises(RuntimeError, match="invalid JSON"):
+    with pytest.raises(RuntimeError, match="no JSON payload"):
         await provider._call("search_flight", {})
 
 
@@ -237,3 +372,43 @@ async def test_mcp_timeout_has_provider_context(monkeypatch):
 
     with pytest.raises(RuntimeError, match="timed out after 1 seconds"):
         await provider._call("search_flight", {})
+
+
+@pytest.mark.asyncio
+async def test_mcp_health_check_requires_business_success(monkeypatch, caplog):
+    provider = FlyAIMcpProvider(make_settings())
+
+    async def fake_call(name, arguments):
+        return {"status": 401, "message": "signature failed", "data": {}}
+
+    monkeypatch.setattr(provider, "_call", fake_call)
+
+    with caplog.at_level(logging.WARNING):
+        healthy = await provider.health_check()
+
+    assert healthy is False
+    assert "signature failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_mcp_health_check_logs_expected_transport_failure(monkeypatch, caplog):
+    provider = FlyAIMcpProvider(make_settings())
+
+    async def fake_call(name, arguments):
+        raise httpx.ConnectError("network unavailable")
+
+    monkeypatch.setattr(provider, "_call", fake_call)
+
+    with caplog.at_level(logging.WARNING):
+        healthy = await provider.health_check()
+
+    assert healthy is False
+    assert "network unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_mcp_health_check_does_not_hide_endpoint_security_error(monkeypatch):
+    provider = FlyAIMcpProvider(make_settings(url="https://evil.example/mcp"))
+
+    with pytest.raises(ValueError, match="official FlyAI MCP endpoint"):
+        await provider.health_check()

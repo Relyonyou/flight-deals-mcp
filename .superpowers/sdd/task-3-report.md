@@ -141,3 +141,152 @@ All checks passed!
 - 成功 JSON 加非零退出不会丢失业务结果；退出码和 stderr 通过 warning 留作诊断。无效 JSON、业务失败与超时不会被误判为成功。
 - 公共类/函数均有中文 docstring；Windows 非零退出兼容、CLI 输出回退、健康检查宽捕获等复杂分支均有中文注释。
 - MCP 网络测试未进行真实联网；测试通过完整响应 fixture 和最小网络边界替身验证请求与解析。真实 SDK 签名已通过本地安装包反射核对。
+
+## 审查修复
+
+### 修复内容
+
+- Bearer 安全边界：`_call()` 在读取 Key 或创建授权 `AsyncClient` 前，只接受
+  `https://flyai.open.fliggy.com/mcp` 及其单个尾斜杠形式；其他 scheme、host、
+  path、port、query 和重复斜杠均以安全配置错误拒绝。
+- MCP 结果解析：同时收集 SDK `structuredContent` 与全部 TextContent 中可解析、
+  含 `status` 的业务对象；唯一或重复相同载荷可用，互相冲突的载荷明确拒绝。
+- MCP 生命周期：`httpx.AsyncClient` 显式采用
+  `settings.search_timeout_seconds`，并由 async context 关闭；测试验证退出后
+  `is_closed=True`。
+- MCP 健康检查：仅 `status == 0` 返回健康；业务失败与预期 provider、MCP、
+  HTTP、操作系统错误返回 `False` 并 warning。官方 endpoint 配置错误继续向上
+  抛出，不被静默折叠。
+- CLI 超时：Windows 使用异步
+  `taskkill /PID <pid> /T /F` 终止 `.cmd -> node` 整个进程树；非 Windows 使用
+  `kill()`。taskkill 与原 CLI 的后续 `communicate()` 都有有限清理超时。
+- CLI stdout：使用 `JSONDecoder.raw_decode()` 从任意位置扫描完整 JSON 对象，
+  支持诊断前缀、pretty JSON 与后置诊断。只采纳含 `status` 的业务 dict；重复
+  相同载荷可用，多个冲突载荷拒绝，单个失败载荷进入既有业务失败诊断。
+- CLI 健康检查：命令名通过 `shutil.which()`；带目录或绝对路径要求真实文件，
+  Windows 要求可启动扩展名，其他平台要求执行权限。
+- 复验身份：SELF_TRANSFER、OFFICIAL、HIDDEN_CITY 均至少匹配航班号、出发机场、
+  到达机场、舱位与出发本地日期；允许同日时刻更新。每次必须唯一匹配，0 或多个
+  候选均返回 `None`；序列方案逐段匹配。
+- SELF_TRANSFER 明确执行 MVP“一张票等于一个直达航段”不变量：
+  `ticket_count != len(segments)` 或空航段时在发起搜索前抛出明确错误。复验成功后
+  更新航段、票面终点、票数、价格、总时长、换机场标记、购买链接与观测时间。
+
+### RED 4：MCP 安全、结果与健康检查
+
+命令：
+
+```powershell
+$env:UV_CACHE_DIR='D:\董鹏超\flight-deals-mcp\.uv-cache'
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest tests/test_flyai_mcp.py -v
+```
+
+关键输出：
+
+```text
+collected 22 items
+15 failed, 7 passed
+AssertionError: assert Timeout(timeout=5.0) == Timeout(timeout=37)
+TypeError: 'ForbiddenAuthorizedClient' object does not support the asynchronous context manager protocol
+RuntimeError: FlyAI MCP tool call failed
+Failed: DID NOT RAISE <class 'RuntimeError'>
+AssertionError: assert True is False
+```
+
+这些失败分别证明旧实现未配置 HTTP timeout、会先为非官方 endpoint 创建授权
+client、忽略 structuredContent/后续文本、未拒绝冲突载荷，并把业务失败误报为健康。
+
+### GREEN 4：MCP 修复
+
+```text
+22 passed in 16.46s
+```
+
+### RED 5：CLI 进程树、stdout 与健康检查
+
+命令：
+
+```powershell
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest tests/test_flyai_cli.py -v
+```
+
+关键输出：
+
+```text
+collected 16 items
+6 failed, 10 passed
+RuntimeError: flyai CLI failed: Assertion failed during Node shutdown
+RuntimeError: flyai CLI failed: node assertion
+AttributeError: FlyAICliProvider has no attribute '_cleanup_timeout_seconds'
+AssertionError: assert True is False
+```
+
+平台测试修正为直接控制 `sys.platform` 后，非 Windows 既有 `kill()` 行为通过，
+Windows 用例继续因没有进程树与有限清理实现而形成有效 RED。
+
+### GREEN 5：CLI 修复
+
+```text
+16 passed in 0.17s
+```
+
+### RED 6：复验票边界、身份与聚合字段
+
+聚焦命令关键输出：
+
+```text
+3 failed, 3 passed, 17 deselected
+AssertionError: invalid ticket boundaries must fail before search
+AssertionError: assert 390 == 420
+AssertionError: wrong-cabin candidate is not None
+```
+
+补充身份/序列聚焦输出：
+
+```text
+3 failed, 20 deselected
+wrong-airport SELF_TRANSFER candidate is not None
+wrong-cabin OFFICIAL candidate is not None
+wrong-second-airport sequence candidate is not None
+```
+
+### GREEN 6：复验修复
+
+```text
+23 passed in 0.19s
+```
+
+### 审查修复最终验证
+
+命令：
+
+```powershell
+$env:UV_CACHE_DIR='D:\董鹏超\flight-deals-mcp\.uv-cache'
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest tests/test_flyai_cli.py tests/test_flyai_mcp.py -v
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest -v
+& 'C:\Users\Administrator\.local\bin\uv.exe' run ruff check src tests
+& 'C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\native\git\cmd\git.exe' diff --check
+```
+
+关键输出：
+
+```text
+45 passed in 17.06s
+82 passed in 16.47s
+All checks passed!
+```
+
+`diff --check` 退出码为 0。
+
+### 审查修复自审
+
+- 逐项覆盖 1 个 Critical、7 个 Important 与 3 个 Minor finding；未修改 Task 4+
+  的路线生成、缓存或 server。
+- 非官方 endpoint 的参数化测试在 `AsyncClient` 构造器处设置计数哨兵，证明任何
+  Bearer client 创建前即失败。
+- 外部边界替身只隔离子进程与 MCP 网络；命令参数、JSON 扫描、normalizer、
+  复验聚合和 httpx client 生命周期均运行真实生产逻辑。
+- Windows 测试不杀真实进程，仅验证 `taskkill` 的真实参数映射和第二次
+  `communicate()` 的有限等待。
+- 所有身份匹配使用统一 helper，OFFICIAL 与 HIDDEN_CITY 共享相同序列唯一匹配
+  路径；SELF_TRANSFER 额外施加一票一段约束。

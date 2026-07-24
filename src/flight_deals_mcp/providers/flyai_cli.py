@@ -3,13 +3,42 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
+import sys
+from pathlib import Path
 
 from flight_deals_mcp.domain.models import FlightOption, FlightSearchQuery
 from flight_deals_mcp.providers.base import verify_via_search
 from flight_deals_mcp.providers.normalizer import normalize_flyai
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_business_payload(output: str) -> dict:
+    """扫描 stdout 任意位置，并提取唯一一致的业务 JSON 对象。"""
+    decoder = json.JSONDecoder()
+    candidates: list[dict] = []
+    index = 0
+    while index < len(output):
+        object_start = output.find("{", index)
+        if object_start < 0:
+            break
+        try:
+            decoded, end = decoder.raw_decode(output, object_start)
+        except json.JSONDecodeError:
+            index = object_start + 1
+            continue
+        index = max(end, object_start + 1)
+        if isinstance(decoded, dict) and "status" in decoded:
+            candidates.append(decoded)
+
+    if not candidates:
+        raise ValueError("flyai CLI returned no JSON payload")
+    payload = candidates[0]
+    if any(candidate != payload for candidate in candidates[1:]):
+        raise RuntimeError("flyai CLI returned conflicting JSON payloads")
+    return payload
 
 
 class FlyAICliProvider:
@@ -20,8 +49,42 @@ class FlyAICliProvider:
             executable or shutil.which("flyai") or shutil.which("flyai.cmd")
         )
         self._timeout_seconds = 60
+        self._cleanup_timeout_seconds = 5
         if not self.executable:
             raise RuntimeError("flyai CLI is not installed")
+
+    async def _terminate_process_tree(
+        self,
+        process: asyncio.subprocess.Process,
+    ) -> None:
+        """按平台终止 CLI；Windows 必须覆盖 cmd 启动的整个进程树。"""
+        if sys.platform != "win32":
+            process.kill()
+            return
+
+        taskkill = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/PID",
+            str(process.pid),
+            "/T",
+            "/F",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await asyncio.wait_for(
+                taskkill.communicate(),
+                timeout=self._cleanup_timeout_seconds,
+            )
+        except TimeoutError:
+            taskkill.kill()
+            try:
+                await asyncio.wait_for(
+                    taskkill.communicate(),
+                    timeout=self._cleanup_timeout_seconds,
+                )
+            except TimeoutError:
+                logger.warning("taskkill did not exit after forced termination")
 
     async def _run(self, *args: str) -> tuple[int, bytes, bytes]:
         """运行一次官方 CLI，并在超时后终止子进程。"""
@@ -37,8 +100,14 @@ class FlyAICliProvider:
                 timeout=self._timeout_seconds,
             )
         except TimeoutError as exc:
-            process.kill()
-            await process.communicate()
+            await self._terminate_process_tree(process)
+            try:
+                await asyncio.wait_for(
+                    process.communicate(),
+                    timeout=self._cleanup_timeout_seconds,
+                )
+            except TimeoutError:
+                logger.warning("flyai CLI process did not exit after termination")
             raise RuntimeError(
                 f"flyai CLI timed out after {self._timeout_seconds} seconds"
             ) from exc
@@ -73,17 +142,10 @@ class FlyAICliProvider:
             detail = stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"flyai CLI failed: {detail}") from exc
         try:
-            payload = json.loads(output)
-        except json.JSONDecodeError as output_error:
-            # 某些 CLI 版本会在 JSON 前打印诊断；单行 JSON 仍可从末行恢复。
-            try:
-                payload = json.loads(output.splitlines()[-1])
-            except (IndexError, json.JSONDecodeError):
-                detail = stderr.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"flyai CLI failed: {detail}") from output_error
-
-        if not isinstance(payload, dict):
-            return normalize_flyai(payload, query)
+            payload = _extract_business_payload(output)
+        except ValueError as exc:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"flyai CLI failed: {detail}") from exc
 
         detail = stderr.decode("utf-8", errors="replace").strip()
         if payload.get("status") != 0:
@@ -107,4 +169,12 @@ class FlyAICliProvider:
 
     async def health_check(self) -> bool:
         """确认官方 CLI 已被显式提供或能从 PATH 找到。"""
-        return bool(self.executable)
+        executable = str(self.executable)
+        path = Path(executable)
+        if path.is_absolute() or path.parent != Path():
+            if not path.is_file():
+                return False
+            if sys.platform == "win32":
+                return path.suffix.lower() in {".bat", ".cmd", ".com", ".exe"}
+            return os.access(path, os.X_OK)
+        return shutil.which(executable) is not None

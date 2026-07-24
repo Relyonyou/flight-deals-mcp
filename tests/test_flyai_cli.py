@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -35,18 +36,36 @@ def option_factory():
         departure_time: str,
         arrival_time: str,
         price: str,
+        *,
+        flight_number: str | None = None,
+        origin_airport: str = "PKX",
+        destination_airport: str = "HGH",
+        cabin: str = "经济舱",
+        observed_hour: int = 12,
     ):
         payload = deepcopy(load_success_payload())
         item = payload["data"]["itemList"][0]
         segment = item["journeys"][0]["segments"][0]
+        departure_at = datetime.fromisoformat(
+            f"2026-08-12T{departure_time}:00"
+        )
+        arrival_at = datetime.fromisoformat(f"2026-08-12T{arrival_time}:00")
         item["ticketPrice"] = price
+        item["totalDuration"] = str(
+            int((arrival_at - departure_at).total_seconds() / 60)
+        )
         segment.update(
             {
                 "depCityName": origin,
                 "arrCityName": destination,
+                "depStationCode": origin_airport,
+                "arrStationCode": destination_airport,
                 "depDateTime": f"2026-08-12 {departure_time}:00",
                 "arrDateTime": f"2026-08-12 {arrival_time}:00",
-                "marketingTransportNo": f"{origin}-{destination}",
+                "marketingTransportNo": (
+                    flight_number or f"{origin}-{destination}"
+                ),
+                "seatClassName": cabin,
             }
         )
         return normalize_flyai(
@@ -56,7 +75,7 @@ def option_factory():
                 destination_city=destination,
                 departure_date=date(2026, 8, 12),
             ),
-            observed_at=datetime(2026, 8, 1, 12, 0, tzinfo=UTC),
+            observed_at=datetime(2026, 8, 1, observed_hour, 0, tzinfo=UTC),
         )[0]
 
     return factory
@@ -154,6 +173,71 @@ async def test_cli_accepts_pretty_printed_json_stdout(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cli_extracts_pretty_json_between_diagnostics(monkeypatch):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    payload = json.dumps(load_success_payload(), ensure_ascii=False, indent=2)
+    stdout = f"starting official CLI\n{payload}\nNode shutdown diagnostic".encode()
+
+    async def fake_run(*args):
+        return 1, stdout, b"Assertion failed during Node shutdown"
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+
+    result = await provider.search(QUERY)
+
+    assert result[0].segments[0].flight_number == "JD5908"
+
+
+@pytest.mark.asyncio
+async def test_cli_accepts_duplicate_equal_business_payloads(monkeypatch):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    payload = json.dumps(load_success_payload(), ensure_ascii=False)
+    stdout = f"{payload}\nretry diagnostic\n{payload}".encode()
+
+    async def fake_run(*args):
+        return 0, stdout, b""
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+
+    result = await provider.search(QUERY)
+
+    assert result[0].segments[0].flight_number == "JD5908"
+
+
+@pytest.mark.asyncio
+async def test_cli_rejects_conflicting_business_payloads(monkeypatch):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    success = json.dumps(load_success_payload(), ensure_ascii=False)
+    failure = json.dumps(
+        {"status": 429, "message": "rate limited", "data": {"itemList": []}}
+    )
+
+    async def fake_run(*args):
+        return 1, f"{success}\n{failure}\nshutdown".encode(), b"node assertion"
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+
+    with pytest.raises(RuntimeError, match="conflicting JSON payloads"):
+        await provider.search(QUERY)
+
+
+@pytest.mark.asyncio
+async def test_cli_reports_single_embedded_business_failure(monkeypatch):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    failure = json.dumps(
+        {"status": 429, "message": "rate limited", "data": {"itemList": []}}
+    )
+
+    async def fake_run(*args):
+        return 2, f"diagnostic\n{failure}\nshutdown".encode(), b"token rejected"
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+
+    with pytest.raises(RuntimeError, match=r"returned 2: rate limited.*token rejected"):
+        await provider.search(QUERY)
+
+
+@pytest.mark.asyncio
 async def test_cli_rejects_non_json_failure(monkeypatch):
     provider = FlyAICliProvider(executable="flyai.cmd")
 
@@ -189,7 +273,7 @@ async def test_cli_rejects_business_failure_and_preserves_process_diagnostics(
 
 
 @pytest.mark.asyncio
-async def test_cli_terminates_process_after_timeout(monkeypatch):
+async def test_cli_terminates_process_after_timeout_on_non_windows(monkeypatch):
     provider = FlyAICliProvider(executable="flyai.cmd")
 
     class FakeProcess:
@@ -214,6 +298,7 @@ async def test_cli_terminates_process_after_timeout(monkeypatch):
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(provider, "_timeout_seconds", 0.001)
 
     with pytest.raises(RuntimeError, match="timed out"):
@@ -221,6 +306,71 @@ async def test_cli_terminates_process_after_timeout(monkeypatch):
 
     assert process.killed is True
     assert process.communicate_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cli_timeout_terminates_windows_process_tree_and_bounds_cleanup(
+    monkeypatch,
+):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    calls = []
+
+    class SearchProcess:
+        pid = 4321
+        returncode = None
+
+        def __init__(self):
+            self.communicate_calls = 0
+
+        async def communicate(self):
+            self.communicate_calls += 1
+            await asyncio.sleep(1)
+            return b"", b""
+
+        def kill(self):
+            raise AssertionError("Windows must terminate the process tree")
+
+    class TaskkillProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"SUCCESS", b""
+
+    search_process = SearchProcess()
+    taskkill_process = TaskkillProcess()
+
+    async def fake_subprocess(*args, **kwargs):
+        calls.append(args)
+        return search_process if len(calls) == 1 else taskkill_process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(provider, "_timeout_seconds", 0.001)
+    monkeypatch.setattr(provider, "_cleanup_timeout_seconds", 0.001)
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        await provider._run("search-flight")
+
+    assert calls[1] == ("taskkill", "/PID", "4321", "/T", "/F")
+    assert search_process.communicate_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cli_health_check_resolves_command_name(monkeypatch):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    monkeypatch.setattr(
+        "flight_deals_mcp.providers.flyai_cli.shutil.which",
+        lambda executable: "C:\\tools\\flyai.cmd" if executable == "flyai.cmd" else None,
+    )
+
+    assert await provider.health_check() is True
+
+
+@pytest.mark.asyncio
+async def test_cli_health_check_rejects_missing_explicit_path(tmp_path):
+    provider = FlyAICliProvider(executable=str(tmp_path / "missing" / "flyai.cmd"))
+
+    assert await provider.health_check() is False
 
 
 @pytest.mark.asyncio
@@ -252,3 +402,267 @@ async def test_self_transfer_verification_requeries_each_ticket(option_factory):
     assert verified is not None
     assert calls == [("北京", "武汉"), ("武汉", "杭州")]
     assert verified.total_price_cny == Decimal(500)
+
+
+@pytest.mark.asyncio
+async def test_self_transfer_rejects_ticket_boundary_mismatch(option_factory):
+    original = option_factory("北京", "武汉", "08:00", "10:00", "300").model_copy(
+        update={
+            "strategy_type": StrategyType.SELF_TRANSFER,
+            "ticket_count": 2,
+        }
+    )
+
+    async def search(query):
+        raise AssertionError("invalid ticket boundaries must fail before search")
+
+    with pytest.raises(ValueError, match="one direct segment per ticket"):
+        await verify_via_search(search, original)
+
+
+@pytest.mark.asyncio
+async def test_self_transfer_requires_unique_full_segment_identity(option_factory):
+    original = option_factory(
+        "北京",
+        "武汉",
+        "08:00",
+        "10:00",
+        "300",
+        origin_airport="PKX",
+        destination_airport="WUH",
+        flight_number="JD1001",
+    ).model_copy(
+        update={
+            "strategy_type": StrategyType.SELF_TRANSFER,
+            "ticket_count": 1,
+        }
+    )
+    wrong_airport = option_factory(
+        "北京",
+        "武汉",
+        "09:00",
+        "11:00",
+        "310",
+        origin_airport="PEK",
+        destination_airport="WUH",
+        flight_number="JD1001",
+    )
+
+    async def wrong_search(query):
+        return [wrong_airport]
+
+    async def ambiguous_search(query):
+        return [original, original.model_copy()]
+
+    assert await verify_via_search(wrong_search, original) is None
+    assert await verify_via_search(ambiguous_search, original) is None
+
+
+@pytest.mark.asyncio
+async def test_self_transfer_recomputes_fields_from_updated_segments(option_factory):
+    first = option_factory(
+        "北京",
+        "武汉",
+        "08:00",
+        "10:00",
+        "300",
+        origin_airport="PKX",
+        destination_airport="WUH-A",
+        flight_number="JD1001",
+    )
+    second = option_factory(
+        "武汉",
+        "杭州",
+        "13:00",
+        "14:30",
+        "200",
+        origin_airport="WUH-B",
+        destination_airport="HGH",
+        flight_number="JD1002",
+    )
+    original = first.model_copy(
+        update={
+            "strategy_type": StrategyType.SELF_TRANSFER,
+            "true_destination": "杭州",
+            "ticketed_destination": "杭州",
+            "segments": [*first.segments, *second.segments],
+            "ticket_count": 2,
+            "total_price_cny": Decimal(500),
+            "total_duration_minutes": 390,
+            "requires_airport_change": False,
+        }
+    )
+    current_first = option_factory(
+        "北京",
+        "武汉",
+        "09:00",
+        "11:00",
+        "310",
+        origin_airport="PKX",
+        destination_airport="WUH-A",
+        flight_number="JD1001",
+        observed_hour=13,
+    )
+    current_second = option_factory(
+        "武汉",
+        "杭州",
+        "14:00",
+        "16:00",
+        "210",
+        origin_airport="WUH-B",
+        destination_airport="HGH",
+        flight_number="JD1002",
+        observed_hour=14,
+    )
+
+    async def search(query):
+        return [current_first] if query.destination_city == "武汉" else [current_second]
+
+    verified = await verify_via_search(search, original)
+
+    assert verified is not None
+    assert verified.total_price_cny == Decimal(520)
+    assert verified.total_duration_minutes == 420
+    assert verified.requires_airport_change is True
+    assert verified.segments == [
+        *current_first.segments,
+        *current_second.segments,
+    ]
+    assert verified.observed_at == current_second.observed_at
+
+
+@pytest.mark.asyncio
+async def test_official_verification_allows_same_day_time_update(option_factory):
+    original = option_factory(
+        "北京",
+        "杭州",
+        "08:00",
+        "10:00",
+        "300",
+        flight_number="JD1001",
+    )
+    current = option_factory(
+        "北京",
+        "杭州",
+        "09:00",
+        "11:00",
+        "320",
+        flight_number="JD1001",
+    )
+
+    async def search(query):
+        return [current]
+
+    verified = await verify_via_search(search, original)
+
+    assert verified is not None
+    assert verified.segments[0].departure_at.hour == 9
+    assert verified.option_id == original.option_id
+
+
+@pytest.mark.asyncio
+async def test_official_verification_rejects_wrong_identity_or_ambiguity(option_factory):
+    original = option_factory(
+        "北京",
+        "杭州",
+        "08:00",
+        "10:00",
+        "300",
+        origin_airport="PKX",
+        flight_number="JD1001",
+    )
+    wrong_cabin = option_factory(
+        "北京",
+        "杭州",
+        "09:00",
+        "11:00",
+        "320",
+        origin_airport="PKX",
+        cabin="公务舱",
+        flight_number="JD1001",
+    )
+
+    async def wrong_search(query):
+        return [wrong_cabin]
+
+    async def ambiguous_search(query):
+        return [original, original.model_copy()]
+
+    assert await verify_via_search(wrong_search, original) is None
+    assert await verify_via_search(ambiguous_search, original) is None
+
+
+@pytest.mark.asyncio
+async def test_hidden_city_verification_preserves_strategy_after_unique_match(
+    option_factory,
+):
+    current = option_factory(
+        "北京",
+        "杭州",
+        "09:00",
+        "11:00",
+        "320",
+        flight_number="JD1001",
+    )
+    original = current.model_copy(
+        update={
+            "option_id": "hidden-option",
+            "strategy_type": StrategyType.HIDDEN_CITY,
+            "true_destination": "武汉",
+        }
+    )
+    calls = []
+
+    async def search(query):
+        calls.append(query)
+        return [current]
+
+    verified = await verify_via_search(search, original)
+
+    assert verified is not None
+    assert verified.strategy_type is StrategyType.HIDDEN_CITY
+    assert verified.true_destination == "武汉"
+    assert verified.option_id == "hidden-option"
+    assert calls[0].transfer_city == "武汉"
+
+
+@pytest.mark.asyncio
+async def test_official_sequence_matches_every_segment_identity(option_factory):
+    first = option_factory(
+        "北京",
+        "武汉",
+        "08:00",
+        "10:00",
+        "300",
+        origin_airport="PKX",
+        destination_airport="WUH",
+        flight_number="JD1001",
+    )
+    second = option_factory(
+        "武汉",
+        "杭州",
+        "11:00",
+        "13:00",
+        "200",
+        origin_airport="WUH",
+        destination_airport="HGH",
+        flight_number="JD1002",
+    )
+    original = first.model_copy(
+        update={
+            "ticketed_destination": "杭州",
+            "true_destination": "杭州",
+            "segments": [*first.segments, *second.segments],
+            "total_price_cny": Decimal(500),
+            "total_duration_minutes": 300,
+        }
+    )
+    wrong_second = second.segments[0].model_copy(update={"destination_airport": "SHA"})
+    candidate = original.model_copy(
+        update={"segments": [*first.segments, wrong_second]}
+    )
+
+    async def search(query):
+        return [candidate]
+
+    assert await verify_via_search(search, original) is None

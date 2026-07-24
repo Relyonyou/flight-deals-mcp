@@ -2,16 +2,63 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
 
 from flight_deals_mcp.domain.models import FlightOption, FlightSearchQuery
 from flight_deals_mcp.providers.base import verify_via_search
 from flight_deals_mcp.providers.normalizer import normalize_flyai
 from flight_deals_mcp.settings import Settings
+
+OFFICIAL_FLYAI_MCP_URL = "https://flyai.open.fliggy.com/mcp"
+logger = logging.getLogger(__name__)
+
+
+class FlyAIProviderError(RuntimeError):
+    """表示可安全折叠为 provider 不可用的协议或上游错误。"""
+
+
+def _official_endpoint(url: str) -> str:
+    """只接受正式 FlyAI HTTPS endpoint，并规范化单个尾斜杠。"""
+    if url == OFFICIAL_FLYAI_MCP_URL or url == f"{OFFICIAL_FLYAI_MCP_URL}/":
+        return OFFICIAL_FLYAI_MCP_URL
+    raise ValueError(
+        f"FlyAI MCP requires official FlyAI MCP endpoint: {OFFICIAL_FLYAI_MCP_URL}"
+    )
+
+
+def _extract_payload(result: Any) -> dict:
+    """从 MCP 结构化结果和全部文本块中提取唯一业务载荷。"""
+    if result.isError:
+        raise FlyAIProviderError("FlyAI MCP tool call failed")
+
+    candidates: list[dict] = []
+    structured = getattr(result, "structuredContent", None)
+    if isinstance(structured, dict) and "status" in structured:
+        candidates.append(structured)
+
+    for block in result.content:
+        text = getattr(block, "text", None)
+        if not isinstance(text, str):
+            continue
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(decoded, dict) and "status" in decoded:
+            candidates.append(decoded)
+
+    if not candidates:
+        raise FlyAIProviderError("FlyAI MCP returned no JSON payload")
+    payload = candidates[0]
+    if any(candidate != payload for candidate in candidates[1:]):
+        raise FlyAIProviderError("FlyAI MCP returned conflicting JSON payloads")
+    return payload
 
 
 class FlyAIMcpProvider:
@@ -22,6 +69,7 @@ class FlyAIMcpProvider:
 
     async def _call(self, name: str, arguments: dict[str, Any]) -> dict:
         """通过标准 Streamable HTTP 调用一个 FlyAI MCP 工具。"""
+        endpoint = _official_endpoint(self.settings.flyai_mcp_url)
         headers = {
             "Authorization": (
                 f"Bearer {self.settings.flyai_api_key.get_secret_value()}"
@@ -29,28 +77,20 @@ class FlyAIMcpProvider:
         }
         try:
             async with asyncio.timeout(self.settings.search_timeout_seconds):
-                async with httpx.AsyncClient(headers=headers) as http_client:
+                async with httpx.AsyncClient(
+                    headers=headers,
+                    timeout=self.settings.search_timeout_seconds,
+                ) as http_client:
                     async with streamable_http_client(
-                        self.settings.flyai_mcp_url,
+                        endpoint,
                         http_client=http_client,
                     ) as (read_stream, write_stream, _):
                         async with ClientSession(read_stream, write_stream) as session:
                             await session.initialize()
                             result = await session.call_tool(name, arguments)
-                            if result.isError or not result.content:
-                                raise RuntimeError("FlyAI MCP tool call failed")
-                            text = getattr(result.content[0], "text", None)
-                            if not text:
-                                raise RuntimeError("FlyAI MCP returned no JSON text")
-                            try:
-                                payload = json.loads(text)
-                            except json.JSONDecodeError as exc:
-                                raise RuntimeError(
-                                    "FlyAI MCP returned invalid JSON text"
-                                ) from exc
-                            return payload
+                            return _extract_payload(result)
         except TimeoutError as exc:
-            raise RuntimeError(
+            raise FlyAIProviderError(
                 "FlyAI MCP timed out after "
                 f"{self.settings.search_timeout_seconds} seconds"
             ) from exc
@@ -81,7 +121,7 @@ class FlyAIMcpProvider:
     async def health_check(self) -> bool:
         """通过最小航班查询验证标准 MCP 连接。"""
         try:
-            await self._call(
+            payload = await self._call(
                 "search_flight",
                 {
                     "origin": "北京",
@@ -90,7 +130,13 @@ class FlyAIMcpProvider:
                     "limit": 1,
                 },
             )
-        # 健康检查必须把协议、网络和上游载荷的任意故障统一折叠为不可用。
-        except Exception:  # noqa: BLE001
+        except (FlyAIProviderError, McpError, httpx.HTTPError, OSError) as exc:
+            logger.warning("FlyAI MCP health check failed: %s", exc)
+            return False
+        if payload.get("status") != 0:
+            logger.warning(
+                "FlyAI MCP health check returned failure: %s",
+                payload.get("message"),
+            )
             return False
         return True
