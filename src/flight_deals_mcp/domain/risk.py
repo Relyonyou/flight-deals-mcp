@@ -13,14 +13,25 @@ HIDDEN_CITY_RISK_REASONS = [
     "未使用航段可能导致后续票联失效",
     "航司可能按实际行程重新计价",
     "托运行李可能运往票面目的地",
+    "未乘坐航段能否退还部分税费取决于票规和渠道，不计入节省金额",
 ]
+SELF_TRANSFER_RISK_REASONS = [
+    "两张独立机票没有联程保护",
+    "托运行李可能需要重新办理",
+    "前序延误导致误机时，后序承运人通常不负责",
+]
+AIRPORT_CHANGE_RISK_REASON = "行程需要更换机场"
 
 
 def apply_risk(
     option: FlightOption,
     request: SearchRequest,
 ) -> FlightOption | None:
-    """按用户约束过滤方案，并完整标注不可省略的业务风险。"""
+    """按用户时长与风险偏好过滤方案。
+
+    隐藏城市仅向无托运行李的探索型请求开放；接受时强制标记高风险，
+    稳定去重并保留已有提示，同时补齐全部不可省略的固定风险文案。
+    """
     if option.total_duration_minutes > request.max_duration_hours * 60:
         return None
 

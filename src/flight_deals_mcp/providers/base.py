@@ -11,12 +11,10 @@ from flight_deals_mcp.domain.models import (
     RiskLevel,
     StrategyType,
 )
-
-SELF_TRANSFER_RISK_REASONS = [
-    "两张独立机票没有联程保护",
-    "托运行李可能需要重新办理",
-]
-AIRPORT_CHANGE_RISK_REASON = "行程需要更换机场"
+from flight_deals_mcp.domain.risk import (
+    AIRPORT_CHANGE_RISK_REASON,
+    SELF_TRANSFER_RISK_REASONS,
+)
 
 
 class FlightProvider(Protocol):

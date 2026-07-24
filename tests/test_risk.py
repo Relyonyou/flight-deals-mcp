@@ -58,7 +58,14 @@ def test_hidden_city_is_removed_without_exploratory_preference(
 def test_hidden_city_keeps_existing_and_all_required_warnings(option_factory):
     accepted = apply_risk(
         option_factory.hidden_city().model_copy(
-            update={"risk_level": RiskLevel.LOW, "risk_reasons": ["旧提示"]}
+            update={
+                "risk_level": RiskLevel.LOW,
+                "risk_reasons": [
+                    "旧提示",
+                    "航变可能绕过真实目的地",
+                    "旧提示",
+                ],
+            }
         ),
         _request(risk_preference=RiskPreference.EXPLORATORY),
     )
@@ -72,4 +79,5 @@ def test_hidden_city_keeps_existing_and_all_required_warnings(option_factory):
         "未使用航段可能导致后续票联失效",
         "航司可能按实际行程重新计价",
         "托运行李可能运往票面目的地",
+        "未乘坐航段能否退还部分税费取决于票规和渠道，不计入节省金额",
     ]

@@ -623,6 +623,7 @@ async def test_self_transfer_refresh_rebuilds_risk_and_clears_derived_scores(
     assert verified.risk_reasons == [
         "两张独立机票没有联程保护",
         "托运行李可能需要重新办理",
+        "前序延误导致误机时，后序承运人通常不负责",
         "行程需要更换机场",
     ]
     assert verified.requires_airport_change is True

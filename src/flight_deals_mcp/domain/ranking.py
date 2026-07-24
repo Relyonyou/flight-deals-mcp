@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 
 from flight_deals_mcp.domain.models import (
@@ -23,6 +24,19 @@ RISK_ORDER = {
     RiskLevel.MEDIUM: 1,
     RiskLevel.HIGH: 2,
 }
+
+
+def _option_fingerprint(option: FlightOption) -> str:
+    """生成不受字段声明顺序和排名派生值影响的完整方案指纹。"""
+    payload = option.model_dump(mode="json")
+    payload.pop("baseline_savings_cny", None)
+    payload.pop("score", None)
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def _score_option(
@@ -58,7 +72,12 @@ def rank_options(
     baseline: FlightOption,
     request: SearchRequest,
 ) -> list[FlightOption]:
-    """用可解释分值确定性排序；分值用于比较，不代表真实货币损失。"""
+    """按真实基准价计算分值并确定性排序。
+
+    价格保持 ``Decimal`` 精度，时间、换机场和策略风险分别罚分；函数返回
+    新模型而不修改输入。前置排序键及 ``option_id`` 均碰撞时，以清除评分
+    派生字段后的完整方案指纹收束顺序。
+    """
     ranked = [
         _score_option(option, baseline, request)
         for option in options
@@ -71,5 +90,6 @@ def rank_options(
             option.total_price_cny,
             option.total_duration_minutes,
             option.option_id,
+            _option_fingerprint(option),
         ),
     )
