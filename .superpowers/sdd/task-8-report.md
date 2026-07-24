@@ -64,3 +64,29 @@
 - 缓存损坏、请求/结果不一致与冲突方案在 Provider 调用前失败，不能伪造可售结论。
 - 价格计算继续以 `Decimal` 进行；即使 Provider 使用 `model_copy` 绕过输入模型校验，输出模型仍阻止非法实时金额。
 - 相等 baseline/options 副本仍被接受，避免将搜索服务正常保存的基准重复误判为损坏。
+
+---
+
+## 最后修复：派生评分字段的规范化快照身份
+
+### RED / GREEN
+
+1. RED：新增“baseline 未评分、options 同方案仅 `baseline_savings_cny=0` / `score=0`”回归后，聚焦测试为 `1 failed, 33 passed`；旧的完整模型相等比较错误地把该正常重复方案视为损坏快照。
+2. GREEN：重复 ID 比较改为 `model_dump(mode="json")` 的 canonical identity，只移除 `baseline_savings_cny` 与 `score` 后比较。聚焦测试为 `34 passed in 0.33s`。
+
+### 保留的冲突边界
+
+- 价格不同或航段不同的同 `option_id` 副本仍报 `invalid cached search snapshot`，并且不会调用 Provider。
+- 购买链接、风险字段、`observed_at` 和其他实际方案字段均仍在 canonical identity 中；没有被过度放宽。
+
+### 最终验证
+
+- 聚焦：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run pytest tests/test_verification_service.py -v`
+  - `34 passed in 0.33s`
+- 全量：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run pytest -v`
+  - `203 passed in 17.37s`
+- Ruff：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run ruff check src tests`
+  - `All checks passed!`
+- 格式：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run ruff format --check src/flight_deals_mcp/services/verification_service.py tests/test_verification_service.py`
+  - `2 files already formatted`
+- Diff：提交前运行 `git diff --cached --check`。

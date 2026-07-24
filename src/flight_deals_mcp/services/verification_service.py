@@ -91,9 +91,20 @@ def _find_original_option(snapshot: FlightSearchResult, option_id: str) -> Fligh
     if not candidates:
         return None
     original = candidates[0]
-    if any(candidate != original for candidate in candidates[1:]):
+    if any(
+        _snapshot_option_identity(candidate) != _snapshot_option_identity(original)
+        for candidate in candidates[1:]
+    ):
         raise ValueError("conflicting option_id in snapshot")
     return original
+
+
+def _snapshot_option_identity(option: FlightOption) -> dict[str, object]:
+    """Normalize only derived ranking fields for duplicate snapshot comparison."""
+    identity = option.model_dump(mode="json")
+    identity.pop("baseline_savings_cny")
+    identity.pop("score")
+    return identity
 
 
 def _recommendation(price_change, segments_changed: bool) -> str:

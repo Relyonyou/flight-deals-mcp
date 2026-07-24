@@ -315,6 +315,75 @@ async def test_verify_rejects_conflicting_duplicate_option_id(option_factory, tm
 
 
 @pytest.mark.asyncio
+async def test_verify_accepts_duplicate_option_id_with_only_ranking_fields_changed(
+    option_factory, tmp_path
+):
+    original = option_factory.official(price="700", duration=120)
+    ranked_copy = original.model_copy(
+        update={"baseline_savings_cny": Decimal(0), "score": Decimal(0)}
+    )
+    cache = SearchCache(tmp_path / "cache.db")
+    request = SearchRequest(
+        origin_city="北京",
+        destination_city="杭州",
+        departure_date="2026-08-12",
+    )
+    snapshot = FlightSearchResult(
+        search_id="search-1",
+        coverage=SearchCoverage(completed=["baseline"]),
+        baseline=original,
+        options=[ranked_copy],
+        searched_at=datetime.now(UTC),
+    )
+    await cache.put_raw(
+        snapshot.search_id,
+        request.model_dump_json(),
+        snapshot.model_dump_json(),
+    )
+    provider = VerificationProvider(original)
+
+    result = await VerificationService(provider, cache).verify(
+        snapshot.search_id, original.option_id
+    )
+
+    assert result.available is True
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_duplicate_option_id_with_conflicting_segments(
+    option_factory, tmp_path
+):
+    original = option_factory.official(price="700", duration=120)
+    conflicting_segment = original.segments[0].model_copy(update={"origin_airport": "PEK"})
+    conflicting = original.model_copy(update={"segments": [conflicting_segment]})
+    cache = SearchCache(tmp_path / "cache.db")
+    request = SearchRequest(
+        origin_city="北京",
+        destination_city="杭州",
+        departure_date="2026-08-12",
+    )
+    snapshot = FlightSearchResult(
+        search_id="search-1",
+        coverage=SearchCoverage(completed=["baseline"]),
+        baseline=original,
+        options=[conflicting],
+        searched_at=datetime.now(UTC),
+    )
+    await cache.put_raw(
+        snapshot.search_id,
+        request.model_dump_json(),
+        snapshot.model_dump_json(),
+    )
+    provider = VerificationProvider(original)
+
+    with pytest.raises(ValueError, match="invalid cached search snapshot"):
+        await VerificationService(provider, cache).verify(snapshot.search_id, original.option_id)
+
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
 async def test_verify_rejects_negative_current_price_from_provider(option_factory, tmp_path):
     original = option_factory.official(price="700", duration=120)
     current = original.model_copy(update={"total_price_cny": Decimal(-1)})
