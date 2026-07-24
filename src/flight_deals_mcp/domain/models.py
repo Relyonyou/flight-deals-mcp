@@ -9,6 +9,13 @@ from enum import StrEnum
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
 
+def _require_timezone_aware(value: datetime) -> datetime:
+    """拒绝 naive 时间，确保跨数据源的时间可安全比较。"""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
+    return value
+
+
 class StrategyType(StrEnum):
     """报价所采用的节省策略类型。"""
 
@@ -70,6 +77,12 @@ class FlightSegment(BaseModel):
     flight_number: str
     cabin: str
 
+    @field_validator("departure_at", "arrival_at")
+    @classmethod
+    def require_aware_times(cls, value: datetime) -> datetime:
+        """确保航段起降时间含有时区信息。"""
+        return _require_timezone_aware(value)
+
 
 class FlightOption(BaseModel):
     """可供用户比较和购买的标准化航班方案。"""
@@ -91,6 +104,12 @@ class FlightOption(BaseModel):
     source: str = "flyai"
     observed_at: datetime
     score: Decimal | None = None
+
+    @field_validator("observed_at")
+    @classmethod
+    def require_aware_observed_at(cls, value: datetime) -> datetime:
+        """确保报价观测时间含有时区信息。"""
+        return _require_timezone_aware(value)
 
     @field_validator("purchase_links")
     @classmethod

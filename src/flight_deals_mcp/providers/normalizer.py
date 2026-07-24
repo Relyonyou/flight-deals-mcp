@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
+
+from pydantic import ValidationError
 
 from flight_deals_mcp.domain.models import (
     FlightOption,
@@ -15,14 +18,158 @@ from flight_deals_mcp.domain.models import (
 
 FLYAI_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 FLYAI_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
+_CENT = Decimal("0.01")
+_REQUIRED_SEGMENT_FIELDS = (
+    "depCityName",
+    "depStationCode",
+    "depDateTime",
+    "arrCityName",
+    "arrStationCode",
+    "arrDateTime",
+    "marketingTransportName",
+    "marketingTransportNo",
+)
+
+
+def _payload_error(detail: str) -> ValueError:
+    """创建带有数据源上下文的载荷错误。"""
+    return ValueError(f"FlyAI payload invalid: {detail}")
+
+
+def _require_mapping(value: object, field_name: str) -> dict:
+    """确认 FlyAI 对象字段仍是 JSON 对象。"""
+    if not isinstance(value, dict):
+        raise _payload_error(f"{field_name} must be an object")
+    return value
+
+
+def _require_list(value: object, field_name: str) -> list:
+    """确认 FlyAI 数组字段仍是 JSON 数组。"""
+    if not isinstance(value, list):
+        raise _payload_error(f"{field_name} must be a list")
+    return value
+
+
+def _require_non_empty_string(value: object, field_name: str) -> str:
+    """确认需要被保留的 FlyAI 字符串字段存在且非空。"""
+    if not isinstance(value, str) or not value.strip():
+        raise _payload_error(f"{field_name} must be a non-empty string")
+    return value
+
+
+def _require_aware_observed_at(observed_at: datetime | None) -> datetime:
+    """生成或校验带时区的报价观测时间。"""
+    if observed_at is None:
+        return datetime.now().astimezone()
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        raise ValueError("observed_at must be timezone-aware")
+    return observed_at
+
+
+def _parse_price(value: object) -> Decimal:
+    """解析 FlyAI 票价并拒绝无法表达为十进制金额的数据。"""
+    if isinstance(value, bool) or not isinstance(value, str | int | float | Decimal):
+        raise _payload_error("ticketPrice must be a decimal number")
+    try:
+        price = Decimal(str(value))
+    except (InvalidOperation, ValueError) as error:
+        raise _payload_error("ticketPrice must be a decimal number") from error
+    if not price.is_finite():
+        raise _payload_error("ticketPrice must be finite")
+    return price
+
+
+def _parse_duration(value: object) -> int:
+    """解析 FlyAI 总时长并拒绝非正整数。"""
+    if isinstance(value, bool) or not isinstance(value, str | int):
+        raise _payload_error("totalDuration must be an integer")
+    try:
+        duration = int(value)
+    except ValueError as error:
+        raise _payload_error("totalDuration must be an integer") from error
+    if duration <= 0:
+        raise _payload_error("totalDuration must be positive")
+    return duration
+
+
+def _parse_flyai_datetime(value: object, field_name: str) -> datetime:
+    """解析 FlyAI 无时区时间字符串并明确按北京时间标注。"""
+    raw_datetime = _require_non_empty_string(value, field_name)
+    try:
+        return datetime.strptime(raw_datetime, FLYAI_DATETIME_FORMAT).replace(
+            tzinfo=FLYAI_TIMEZONE
+        )
+    except ValueError as error:
+        raise _payload_error(f"{field_name} has an invalid datetime") from error
+
+
+def _parse_purchase_url(value: object) -> str:
+    """校验可传入领域模型的 HTTPS 购买链接。"""
+    jump_url = _require_non_empty_string(value, "jumpUrl")
+    parsed_url = urlparse(jump_url)
+    if parsed_url.scheme != "https" or not parsed_url.netloc:
+        raise _payload_error("jumpUrl must be an absolute HTTPS URL")
+    return jump_url
+
+
+def _segments_from_item(item: dict) -> list[FlightSegment]:
+    """展开一条 FlyAI 报价中的全部航段，并验证每层结构。"""
+    journeys = _require_list(item.get("journeys"), "journeys")
+    if not journeys:
+        raise _payload_error("journeys must not be empty")
+
+    segments: list[FlightSegment] = []
+    for journey_index, journey_value in enumerate(journeys):
+        journey = _require_mapping(journey_value, f"journeys[{journey_index}]")
+        raw_segments = _require_list(
+            journey.get("segments"), f"journeys[{journey_index}].segments"
+        )
+        if not raw_segments:
+            raise _payload_error(f"journeys[{journey_index}].segments must not be empty")
+        for segment_index, raw_value in enumerate(raw_segments):
+            raw = _require_mapping(
+                raw_value, f"journeys[{journey_index}].segments[{segment_index}]"
+            )
+            missing_fields = [field for field in _REQUIRED_SEGMENT_FIELDS if field not in raw]
+            if missing_fields:
+                raise _payload_error(
+                    f"journeys[{journey_index}].segments[{segment_index}] missing "
+                    f"{', '.join(missing_fields)}"
+                )
+            # FlyAI 时间没有偏移信息；国内航班统一按北京时间解释，避免跨源比较混入 naive 时间。
+            segments.append(
+                FlightSegment(
+                    origin_city=_require_non_empty_string(raw["depCityName"], "depCityName"),
+                    origin_airport=_require_non_empty_string(
+                        raw["depStationCode"], "depStationCode"
+                    ),
+                    destination_city=_require_non_empty_string(
+                        raw["arrCityName"], "arrCityName"
+                    ),
+                    destination_airport=_require_non_empty_string(
+                        raw["arrStationCode"], "arrStationCode"
+                    ),
+                    departure_at=_parse_flyai_datetime(raw["depDateTime"], "depDateTime"),
+                    arrival_at=_parse_flyai_datetime(raw["arrDateTime"], "arrDateTime"),
+                    airline=_require_non_empty_string(
+                        raw["marketingTransportName"], "marketingTransportName"
+                    ),
+                    flight_number=_require_non_empty_string(
+                        raw["marketingTransportNo"], "marketingTransportNo"
+                    ),
+                    cabin=_require_non_empty_string(raw.get("seatClassName", "经济舱"), "seatClassName"),
+                )
+            )
+    return segments
 
 
 def _option_id(segments: list[FlightSegment], price: Decimal) -> str:
-    """基于航段身份和价格生成稳定的报价标识。"""
+    """基于航段身份和以分规范化后的价格生成稳定报价标识。"""
     identity = "|".join(
         f"{segment.flight_number}:{segment.departure_at.isoformat()}" for segment in segments
     )
-    return hashlib.sha256(f"{identity}|{price}".encode()).hexdigest()[:16]
+    price_in_fen = int((price.quantize(_CENT) * 100).to_integral_value())
+    return hashlib.sha256(f"{identity}|{price_in_fen}".encode()).hexdigest()[:16]
 
 
 def normalize_flyai(
@@ -31,46 +178,35 @@ def normalize_flyai(
     *,
     observed_at: datetime | None = None,
 ) -> list[FlightOption]:
-    """将 FlyAI 响应转换为稳定领域模型，失败响应不会伪装成空报价。"""
-    # 非成功响应通常代表上游拒绝或查询失败；继续解析会把故障误报成无可售航班。
-    if payload.get("status") != 0:
-        raise ValueError(f"FlyAI returned failure: {payload.get('message')}")
+    """将 FlyAI 响应转换为稳定领域模型，损坏载荷会产生带来源上下文的异常。"""
+    response = _require_mapping(payload, "response")
+    if response.get("status") != 0:
+        raise ValueError(f"FlyAI returned failure: {response.get('message')}")
 
-    observed_at = observed_at or datetime.now().astimezone()
+    observed_at = _require_aware_observed_at(observed_at)
+    data = _require_mapping(response.get("data"), "data")
+    items = _require_list(data.get("itemList"), "data.itemList")
     options: list[FlightOption] = []
-    for item in payload.get("data", {}).get("itemList", []):
-        segments = [
-            FlightSegment(
-                origin_city=raw["depCityName"],
-                origin_airport=raw["depStationCode"],
-                destination_city=raw["arrCityName"],
-                destination_airport=raw["arrStationCode"],
-                # FlyAI 时间字符串不携带偏移；国内航班按北京时间解释，避免后续跨源比较混入 naive 时间。
-                departure_at=datetime.strptime(
-                    raw["depDateTime"], FLYAI_DATETIME_FORMAT
-                ).replace(tzinfo=FLYAI_TIMEZONE),
-                arrival_at=datetime.strptime(
-                    raw["arrDateTime"], FLYAI_DATETIME_FORMAT
-                ).replace(tzinfo=FLYAI_TIMEZONE),
-                airline=raw["marketingTransportName"],
-                flight_number=raw["marketingTransportNo"],
-                cabin=raw.get("seatClassName", "经济舱"),
+    for item_index, item_value in enumerate(items):
+        item = _require_mapping(item_value, f"data.itemList[{item_index}]")
+        try:
+            segments = _segments_from_item(item)
+            price = _parse_price(item.get("ticketPrice"))
+            duration = _parse_duration(item.get("totalDuration"))
+            purchase_url = _parse_purchase_url(item.get("jumpUrl"))
+            options.append(
+                FlightOption(
+                    option_id=_option_id(segments, price),
+                    strategy_type=StrategyType.OFFICIAL,
+                    true_destination=query.destination_city,
+                    ticketed_destination=segments[-1].destination_city,
+                    segments=segments,
+                    total_price_cny=price,
+                    total_duration_minutes=duration,
+                    purchase_links=[purchase_url],
+                    observed_at=observed_at,
+                )
             )
-            for journey in item["journeys"]
-            for raw in journey["segments"]
-        ]
-        price = Decimal(item["ticketPrice"])
-        options.append(
-            FlightOption(
-                option_id=_option_id(segments, price),
-                strategy_type=StrategyType.OFFICIAL,
-                true_destination=query.destination_city,
-                ticketed_destination=segments[-1].destination_city,
-                segments=segments,
-                total_price_cny=price,
-                total_duration_minutes=int(item["totalDuration"]),
-                purchase_links=[item["jumpUrl"]],
-                observed_at=observed_at,
-            )
-        )
+        except ValidationError as error:
+            raise _payload_error(f"data.itemList[{item_index}] failed validation") from error
     return options
