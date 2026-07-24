@@ -9,6 +9,7 @@ from flight_deals_mcp.domain.models import (
     FlightSearchResult,
     SearchCoverage,
     SearchRequest,
+    VerificationResult,
 )
 from flight_deals_mcp.services.verification_service import VerificationService
 from flight_deals_mcp.storage.cache import SearchCache
@@ -220,6 +221,162 @@ async def test_verify_rejects_corrupt_snapshot(tmp_path):
 
     with pytest.raises(ValueError, match="invalid cached search snapshot"):
         await VerificationService(VerificationProvider(None), cache).verify("search-1", "option-1")
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_corrupt_request_snapshot(option_factory, tmp_path):
+    original = option_factory.official(price="700", duration=120)
+    cache, snapshot = await make_snapshot(tmp_path, original)
+    await cache.put_raw(snapshot.search_id, "not-json", snapshot.model_dump_json())
+
+    with pytest.raises(ValueError, match="invalid cached search snapshot"):
+        await VerificationService(VerificationProvider(original), cache).verify(
+            snapshot.search_id, original.option_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_snapshot_with_mismatched_search_id(option_factory, tmp_path):
+    original = option_factory.official(price="700", duration=120)
+    cache, snapshot = await make_snapshot(tmp_path, original)
+    mismatched = snapshot.model_copy(update={"search_id": "other-search"})
+    request = SearchRequest(
+        origin_city="北京",
+        destination_city="杭州",
+        departure_date="2026-08-12",
+    )
+    await cache.put_raw(snapshot.search_id, request.model_dump_json(), mismatched.model_dump_json())
+
+    with pytest.raises(ValueError, match="invalid cached search snapshot"):
+        await VerificationService(VerificationProvider(original), cache).verify(
+            snapshot.search_id, original.option_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_verify_finds_baseline_option_when_options_are_empty(option_factory, tmp_path):
+    original = option_factory.official(price="700", duration=120)
+    cache = SearchCache(tmp_path / "cache.db")
+    request = SearchRequest(
+        origin_city="北京",
+        destination_city="杭州",
+        departure_date="2026-08-12",
+    )
+    snapshot = FlightSearchResult(
+        search_id="search-1",
+        coverage=SearchCoverage(completed=["baseline"]),
+        baseline=original,
+        options=[],
+        searched_at=datetime.now(UTC),
+    )
+    await cache.put_raw(
+        snapshot.search_id,
+        request.model_dump_json(),
+        snapshot.model_dump_json(),
+    )
+    provider = VerificationProvider(original)
+
+    result = await VerificationService(provider, cache).verify(
+        snapshot.search_id, original.option_id
+    )
+
+    assert result.available is True
+    assert provider.calls == [original]
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_conflicting_duplicate_option_id(option_factory, tmp_path):
+    original = option_factory.official(price="700", duration=120)
+    conflicting = original.model_copy(update={"total_price_cny": Decimal(701)})
+    cache = SearchCache(tmp_path / "cache.db")
+    request = SearchRequest(
+        origin_city="北京",
+        destination_city="杭州",
+        departure_date="2026-08-12",
+    )
+    snapshot = FlightSearchResult(
+        search_id="search-1",
+        coverage=SearchCoverage(completed=["baseline"]),
+        baseline=original,
+        options=[conflicting],
+        searched_at=datetime.now(UTC),
+    )
+    await cache.put_raw(
+        snapshot.search_id,
+        request.model_dump_json(),
+        snapshot.model_dump_json(),
+    )
+    provider = VerificationProvider(original)
+
+    with pytest.raises(ValueError, match="invalid cached search snapshot"):
+        await VerificationService(provider, cache).verify(snapshot.search_id, original.option_id)
+
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_negative_current_price_from_provider(option_factory, tmp_path):
+    original = option_factory.official(price="700", duration=120)
+    current = original.model_copy(update={"total_price_cny": Decimal(-1)})
+    cache, snapshot = await make_snapshot(tmp_path, original)
+
+    with pytest.raises(ValueError, match="amount must be finite and non-negative"):
+        await VerificationService(VerificationProvider(current), cache).verify(
+            snapshot.search_id, original.option_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_negative_old_price_in_snapshot(option_factory, tmp_path):
+    invalid_old = option_factory.official(price="700", duration=120).model_copy(
+        update={"total_price_cny": Decimal(-1)}
+    )
+    cache, snapshot = await make_snapshot(tmp_path, invalid_old)
+
+    with pytest.raises(ValueError, match="invalid cached search snapshot"):
+        await VerificationService(VerificationProvider(invalid_old), cache).verify(
+            snapshot.search_id, invalid_old.option_id
+        )
+
+
+@pytest.mark.parametrize("price", ["NaN", "Infinity", "-Infinity", "-1"])
+def test_flight_option_rejects_nonfinite_or_negative_price(option_factory, price):
+    original = option_factory.official(price="700", duration=120)
+    payload = original.model_dump()
+    payload["total_price_cny"] = price
+
+    with pytest.raises(ValueError, match="amount must be finite and non-negative"):
+        FlightOption.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("old_price_cny", "-1", "amount must be finite and non-negative"),
+        ("old_price_cny", "NaN", "amount must be finite and non-negative"),
+        ("current_price_cny", "Infinity", "amount must be finite and non-negative"),
+        ("current_price_cny", "-1", "amount must be finite and non-negative"),
+        ("price_change_cny", "NaN", "amount must be finite"),
+        ("price_change_cny", "Infinity", "amount must be finite"),
+    ],
+)
+def test_verification_result_rejects_invalid_monetary_values(field, value, message):
+    payload = {
+        "search_id": "search-1",
+        "option_id": "option-1",
+        "available": True,
+        "old_price_cny": Decimal(700),
+        "current_price_cny": Decimal(700),
+        "price_change_cny": Decimal(0),
+        "segments_changed": False,
+        "purchase_links": ["https://example.com/buy"],
+        "verified_at": datetime.now(UTC),
+        "recommendation": "test",
+    }
+    payload[field] = value
+
+    with pytest.raises(ValueError, match=message):
+        VerificationResult.model_validate(payload)
 
 
 @pytest.mark.asyncio

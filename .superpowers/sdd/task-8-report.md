@@ -30,3 +30,37 @@
 - `VerificationService` 不捕获 Provider 调用异常，保证故障和取消不能被伪装成不可售。
 - `verified_at` 由 `datetime.now(UTC)` 产生，模型也拒绝 naive 时间。
 - 本任务未接入 MCP 层，遵守任务边界。
+
+---
+
+## 审查修复：快照完整性与金额边界
+
+### 修复内容
+
+- 核验读取快照时同时解析并验证 `request_json`（`SearchRequest`）和 `result_json`（`FlightSearchResult`）；任一解析/模型错误及结果 `search_id` 不匹配均统一为 `ValueError("invalid cached search snapshot")`，并保留原始异常作为 cause。
+- 候选方案同时检查 `options` 与 `baseline`。相同 `option_id` 的完全相等副本可接受；同 ID 但字段不同视为损坏快照，阻止调用 Provider。
+- `FlightOption.total_price_cny` 与 `VerificationResult` 的旧价、实时价必须为有限且非负的 `Decimal`；价差允许负数但必须有限。模型校验的错误消息明确说明金额约束。
+- Provider 调用保持不捕获异常/取消；`verified_at` 继续只在 `await provider.verify(...)` 返回后生成。
+
+### RED / GREEN
+
+1. RED：新增 16 个审查回归用例后，聚焦测试为 `16 failed, 16 passed`。失败覆盖损坏 request JSON、结果 ID 错配、baseline-only、冲突重复 ID、绕过 `FlightOption` 的负实时价，以及 NaN/Infinity/负数金额。
+2. GREEN：加入双快照解析、候选一致性检测和金额验证器后，聚焦测试为 `32 passed in 0.31s`。
+
+### 最终验证
+
+- 聚焦：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run pytest tests/test_verification_service.py -v`
+  - `32 passed in 0.31s`
+- 全量：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run pytest -v`
+  - `201 passed in 17.37s`
+- Ruff：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run ruff check src tests`
+  - `All checks passed!`
+- 格式：`UV_CACHE_DIR=D:\董鹏超\flight-deals-mcp\.uv-cache uv run ruff format --check src/flight_deals_mcp/domain/models.py src/flight_deals_mcp/services/verification_service.py tests/test_verification_service.py`
+  - `3 files already formatted`
+- Diff：提交前运行 `git diff --cached --check`。
+
+### 自审
+
+- 缓存损坏、请求/结果不一致与冲突方案在 Provider 调用前失败，不能伪造可售结论。
+- 价格计算继续以 `Decimal` 进行；即使 Provider 使用 `model_copy` 绕过输入模型校验，输出模型仍阻止非法实时金额。
+- 相等 baseline/options 副本仍被接受，避免将搜索服务正常保存的基准重复误判为损坏。

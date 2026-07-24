@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
@@ -14,6 +14,28 @@ def _require_timezone_aware(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("datetime must be timezone-aware")
     return value
+
+
+def _require_non_negative_finite_amount(value: object) -> Decimal:
+    """Parse a monetary amount while rejecting negative and non-finite values."""
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("amount must be finite and non-negative") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("amount must be finite and non-negative")
+    return amount
+
+
+def _require_finite_amount(value: object) -> Decimal:
+    """Parse a signed price difference while rejecting NaN and infinity."""
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("amount must be finite") from exc
+    if not amount.is_finite():
+        raise ValueError("amount must be finite")
+    return amount
 
 
 class StrategyType(StrEnum):
@@ -105,6 +127,12 @@ class FlightOption(BaseModel):
     observed_at: datetime
     score: Decimal | None = None
 
+    @field_validator("total_price_cny", mode="before")
+    @classmethod
+    def require_non_negative_finite_price(cls, value: object) -> Decimal:
+        """拒绝负数、NaN 和无穷大的机票总价。"""
+        return _require_non_negative_finite_amount(value)
+
     @field_validator("observed_at")
     @classmethod
     def require_aware_observed_at(cls, value: datetime) -> datetime:
@@ -152,6 +180,28 @@ class VerificationResult(BaseModel):
     purchase_links: list[HttpUrl]
     verified_at: datetime
     recommendation: str
+
+    @field_validator("old_price_cny", mode="before")
+    @classmethod
+    def require_non_negative_finite_old_price(cls, value: object) -> Decimal:
+        """验证快照中的原价仍是可用金额。"""
+        return _require_non_negative_finite_amount(value)
+
+    @field_validator("current_price_cny", mode="before")
+    @classmethod
+    def require_non_negative_finite_current_price(cls, value: object) -> Decimal | None:
+        """验证实时价格仍是可用金额。"""
+        if value is None:
+            return None
+        return _require_non_negative_finite_amount(value)
+
+    @field_validator("price_change_cny", mode="before")
+    @classmethod
+    def require_finite_price_change(cls, value: object) -> Decimal | None:
+        """价格差可以为负数，但不能是 NaN 或无穷大。"""
+        if value is None:
+            return None
+        return _require_finite_amount(value)
 
     @field_validator("verified_at")
     @classmethod

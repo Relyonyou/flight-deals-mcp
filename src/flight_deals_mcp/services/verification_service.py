@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from flight_deals_mcp.domain.models import (
     FlightOption,
     FlightSearchResult,
+    SearchRequest,
     VerificationResult,
 )
 from flight_deals_mcp.providers.base import FlightProvider
@@ -30,16 +31,16 @@ class VerificationService:
         if snapshot is None:
             raise KeyError("search_id not found")
 
-        _, result_json = snapshot
+        request_json, result_json = snapshot
         try:
+            SearchRequest.model_validate_json(request_json)
             original_result = FlightSearchResult.model_validate_json(result_json)
+            if original_result.search_id != search_id:
+                raise ValueError("snapshot search_id mismatch")
+            original = _find_original_option(original_result, option_id)
         except ValueError as exc:
             raise ValueError("invalid cached search snapshot") from exc
 
-        original = next(
-            (option for option in original_result.options if option.option_id == option_id),
-            None,
-        )
         if original is None:
             raise KeyError("option_id not found")
 
@@ -78,6 +79,21 @@ class VerificationService:
 def _segments_changed(original: FlightOption, current: FlightOption) -> bool:
     """Compare the full ordered segment sequence rather than flight numbers alone."""
     return original.segments != current.segments
+
+
+def _find_original_option(snapshot: FlightSearchResult, option_id: str) -> FlightOption | None:
+    """Find a unique semantic option across both baseline and options."""
+    candidates = [
+        option
+        for option in [*snapshot.options, snapshot.baseline]
+        if option is not None and option.option_id == option_id
+    ]
+    if not candidates:
+        return None
+    original = candidates[0]
+    if any(candidate != original for candidate in candidates[1:]):
+        raise ValueError("conflicting option_id in snapshot")
+    return original
 
 
 def _recommendation(price_change, segments_changed: bool) -> str:
