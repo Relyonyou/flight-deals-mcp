@@ -1,8 +1,12 @@
 """受限路线候选生成的行为测试。"""
 
+import re
 from datetime import date
 
+import pytest
+
 from flight_deals_mcp.domain.models import RiskPreference, SearchRequest
+from flight_deals_mcp.route_engine import candidate_generator
 from flight_deals_mcp.route_engine.candidate_generator import CandidateGenerator
 
 
@@ -98,3 +102,70 @@ def test_hidden_city_queries_are_unique_bounded_and_exclude_origin() -> None:
     assert all(query.transfer_city == "杭州" for query in queries)
     assert all(query.destination_city != "北京" for query in queries)
     assert len(queries) == 10
+
+
+@pytest.mark.parametrize(
+    ("field", "unknown_city"),
+    [("origin_city", "东京"), ("destination_city", "东京")],
+)
+def test_all_generators_reject_unknown_endpoint(field: str, unknown_city: str) -> None:
+    """任一端点不在国内机场映射时，不生成任何类型的查询。"""
+    request = _request(
+        **{field: unknown_city, "risk_preference": RiskPreference.EXPLORATORY}
+    )
+    generator = CandidateGenerator()
+
+    assert generator.date_queries(request) == []
+    assert generator.self_transfer_hubs(request) == []
+    assert generator.hidden_city_queries(request) == []
+
+
+def test_hidden_city_excludes_origin_and_true_destination() -> None:
+    """隐藏城市候选不能退化为出发地或真实目的地的普通行程。"""
+    generator = CandidateGenerator()
+    generator.onward["杭州"] = ["杭州", "北京", "武汉"]
+
+    queries = generator.hidden_city_queries(
+        _request(risk_preference=RiskPreference.EXPLORATORY)
+    )
+
+    assert [query.destination_city for query in queries] == ["武汉"]
+
+
+def test_date_queries_skip_past_dates_and_keep_today_and_future(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """日期浮动不生成过去日期，今天请求仍保留今天与明天。"""
+    today = date(2026, 8, 12)
+    monkeypatch.setattr(candidate_generator, "_current_china_date", lambda: today)
+    generator = CandidateGenerator()
+
+    assert generator.date_queries(_request(departure_date=date(2026, 8, 11))) == []
+    assert generator.hidden_city_queries(
+        _request(
+            departure_date=date(2026, 8, 11),
+            risk_preference=RiskPreference.EXPLORATORY,
+        )
+    ) == []
+    assert [query.departure_date for query in generator.date_queries(_request(date_flex_days=1))] == [
+        date(2026, 8, 12),
+        date(2026, 8, 13),
+    ]
+
+
+def test_static_candidate_data_is_consistent_domestic_seed_data() -> None:
+    """机场与后续目的地数据仅包含互相可解析的国内候选城市。"""
+    generator = CandidateGenerator()
+
+    for city, airports in generator.airports.items():
+        assert city
+        assert airports
+        assert all(re.fullmatch(r"[A-Z]{3}", airport) for airport in airports)
+        assert len(airports) == len(set(airports))
+
+    for departure_city, destinations in generator.onward.items():
+        assert departure_city in generator.airports
+        assert destinations
+        assert len(destinations) == len(set(destinations))
+        assert departure_city not in destinations
+        assert all(destination_city in generator.airports for destination_city in destinations)
