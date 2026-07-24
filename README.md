@@ -3,12 +3,18 @@
 这是一个本地运行的 Python MCP Server，用来比较中国大陆境内航班方案。你可以让
 支持 MCP 的 AI 客户端搜索低价路线，再在准备购买时重新核验价格和可售状态。
 
-项目当前严格限定为：
+项目当前的 MVP 使用意图是：
 
 - 中国大陆境内民航路线；
 - 单程；
 - 1 名成人；
 - 经济舱。
+
+服务会向上游发送出发地、目的地、日期，并发送经济舱和单程等上游支持的约束。但是，
+官方 `@fly-ai/flyai-cli` 1.0.16 所带 `search_flight` schema **不提供乘客人数参数**。
+因此，“1 名成人”目前是本项目固定的搜索意图，实际报价依赖上游默认语义，尚未经过
+独立验证；购买页必须再次确认该价格确实适用于 1 名成人。项目不会向上游编造
+`adult_count` 或其他不存在的字段。
 
 它只提供两个 MCP 工具：
 
@@ -18,6 +24,13 @@
 本项目不会创建订单、收款、支付、出票、退改签，也不代替航空公司或售票平台的
 最终页面。即使首次搜索刚完成，购买前也必须调用 `verify_flight_option`；只有外部
 售票页当时显示的价格、库存和规则才是最终依据。
+
+## 验收状态
+
+自动化 MVP 代码已通过测试、静态检查和构建验证，但 24 条路线的人工价格、航段、
+购买链接和单成人报价核对仍未执行。因此当前版本**未通过生产验收**，不能把自动化
+测试通过解释为航班数据、市场覆盖或正式生产可用性已经得到确认。待执行矩阵见
+`docs\acceptance\manual-route-matrix.md`。
 
 ## 它会尝试哪些策略
 
@@ -56,36 +69,57 @@ npm --version
 进入项目目录并创建环境：
 
 ```powershell
-Set-Location 'D:\projects\flight-deals-mcp'
+Set-Location 'D:\董鹏超\flight-deals-mcp'
 uv sync
 ```
 
-`D:\projects\flight-deals-mcp` 是示例绝对路径，请替换成你自己的项目路径。
+本文后续可直接复制的配置使用当前机器真实路径
+`D:\董鹏超\flight-deals-mcp` 和
+`C:\Users\Administrator\.local\bin\uv.exe`。移动项目或换一台电脑后，请用
+`(Get-Command uv).Source` 查询 uv，并把所有绝对路径替换成新位置。
 
-### 2. 选择数据接入模式
+### 2. 安装并配置官方 FlyAI CLI
 
-#### 默认：`official_cli` 体验模式
-
-体验模式不要求 `FLYAI_API_KEY`，但必须安装官方 FlyAI CLI：
+安装当前验证的官方 CLI 版本：
 
 ```powershell
 npm install --global '@fly-ai/flyai-cli@1.0.16'
 flyai --help
+```
+
+#### 推荐的稳定路径：`official_cli` + 正式 Key
+
+FlyAI 官方快速开始建议配置正式 Key，以获得更充足的调用次数和更稳定的服务。本项目
+也把“官方 CLI + 正式 Key”作为首选正式使用路径：
+
+```powershell
+$env:FLYAI_API_KEY = '替换为你的正式 Key'
+flyai config set FLYAI_API_KEY $env:FLYAI_API_KEY
 $env:FLIGHT_PROVIDER_MODE = 'official_cli'
 ```
 
-这是开箱默认值，所以最后一行可以省略。免 Key 是本项目在本机探测中可用的体验路径，
-不是官方稳定服务承诺；其能力、额度、稳定性和返回范围可能受限。FlyAI 官方快速开始
-建议配置正式 Key，以获得更充足的调用次数和更稳定的服务。安装 CLI 后请重启 MCP
-客户端，确保它能从 `PATH` 找到 `flyai`/`flyai.cmd`。
+`official_cli` 是项目默认模式，所以最后一行可以省略。`flyai config set` 会把 Key
+交给官方 CLI 的本地配置管理；不要把真实 Key 写进 README、Git 或聊天记录。配置后
+重启 MCP 客户端，确保它能从 `PATH` 找到 `flyai`/`flyai.cmd`。
+
+#### 无 Key 的 `official_cli` 体验路径
+
+本机探测表明，安装官方 CLI 后，不设置 `FLYAI_API_KEY` 也可能获得体验调用。它不是
+官方稳定服务承诺，能力、次数、稳定性和返回范围都可能受限，只适合本地试用。默认
+设置仍是：
+
+```powershell
+$env:FLIGHT_PROVIDER_MODE = 'official_cli'
+```
 
 Windows 上官方 CLI 有时会先输出业务成功 JSON（`status: 0`），随后在 Node.js 退出
 阶段返回退出码 1。本项目会接受该成功业务载荷，同时把非零退出信息保留为警告；若
 业务 `status` 不是 0，仍会按失败处理。
 
-#### 正式接入：`direct_mcp`
+#### 实验性、未实测：`direct_mcp`
 
-标准 MCP 直连必须使用从 FlyAI 官方控制台取得的正式 Key：
+`direct_mcp` 是实验性、未实测的标准 Bearer-Key 直连路径，不是当前推荐或已验收的
+生产路径。该代码路径要求从 FlyAI 官方控制台取得正式 Key：
 
 ```powershell
 $env:FLIGHT_PROVIDER_MODE = 'direct_mcp'
@@ -93,8 +127,9 @@ $env:FLYAI_API_KEY = '替换为你的正式 Key'
 $env:FLYAI_MCP_URL = 'https://flyai.open.fliggy.com/mcp'
 ```
 
-没有正式 `FLYAI_API_KEY` 时，`direct_mcp` 会拒绝启动。不要从 CLI 中提取或复制私有
-签名、内置凭据或未公开请求头。
+没有正式 `FLYAI_API_KEY` 时，`direct_mcp` 会拒绝启动。本项目尚未用正式 Key 对该
+Bearer 路径做实时验证；优先使用上面的官方 CLI 正式 Key 流程。不要从 CLI 中提取或
+复制私有签名、内置凭据或未公开请求头。
 
 ### 3. 在终端试启动
 
@@ -105,22 +140,55 @@ uv run flight-deals-mcp
 这是 `stdio` Server，启动后安静等待 MCP 客户端发送协议消息是正常现象。不要在同一
 终端向它输入普通聊天文字；按 `Ctrl+C` 可停止。
 
-## MCP 客户端 stdio 配置
+## Codex stdio 配置
 
-下面是 Codex、Claude Desktop 等客户端常见的通用 `mcpServers` JSON 结构。它是完整、
-有效的 JSON；只需把两个 Windows 绝对路径替换为本机实际路径，再将该对象合并到客户
-端的 MCP 配置中。JSON 中的反斜杠必须写成 `\\`。
+Codex 使用 CLI 注册 MCP，或读取 `config.toml` 的 `[mcp_servers.<id>]`，不使用
+Claude Desktop 风格的 `mcpServers` JSON。
 
-默认 `official_cli` 体验模式：
+### 方式一：Codex CLI
+
+在 PowerShell 中运行以下完整命令：
+
+```powershell
+codex mcp add flight-deals --env FLIGHT_PROVIDER_MODE=official_cli -- 'C:\Users\Administrator\.local\bin\uv.exe' --directory 'D:\董鹏超\flight-deals-mcp' run flight-deals-mcp
+```
+
+这里让 `uv --directory` 把 Server 工作目录固定到项目目录。正式 Key 应先通过
+`flyai config set FLYAI_API_KEY ...` 交给官方 CLI，不要直接写进命令历史。
+
+### 方式二：Codex `config.toml`
+
+把下面配置加入 Codex 的 `config.toml`：
+
+```toml
+[mcp_servers.flight-deals]
+command = 'C:\Users\Administrator\.local\bin\uv.exe'
+args = ["run", "flight-deals-mcp"]
+cwd = 'D:\董鹏超\flight-deals-mcp'
+startup_timeout_sec = 90
+tool_timeout_sec = 90
+
+[mcp_servers.flight-deals.env]
+FLIGHT_PROVIDER_MODE = "official_cli"
+```
+
+搜索服务自身总预算为 60 秒，因此启动和工具超时均设为 90 秒，避免客户端先于 Server
+结束调用。保存后完全退出并重启 Codex；它应只发现 `find_flight_options` 和
+`verify_flight_option` 两个工具。
+
+## Claude Desktop / 通用 JSON stdio 配置
+
+以下是使用 `mcpServers` 的客户端常见结构，包括 Claude Desktop 风格配置。它是完整、
+有效的 JSON，反斜杠必须写成 `\\`：
 
 ```json
 {
   "mcpServers": {
     "flight-deals": {
-      "command": "C:\\Users\\YOUR_NAME\\.local\\bin\\uv.exe",
+      "command": "C:\\Users\\Administrator\\.local\\bin\\uv.exe",
       "args": [
         "--directory",
-        "D:\\projects\\flight-deals-mcp",
+        "D:\\董鹏超\\flight-deals-mcp",
         "run",
         "flight-deals-mcp"
       ],
@@ -132,37 +200,14 @@ uv run flight-deals-mcp
 }
 ```
 
-正式 `direct_mcp` 模式：
-
-```json
-{
-  "mcpServers": {
-    "flight-deals": {
-      "command": "C:\\Users\\YOUR_NAME\\.local\\bin\\uv.exe",
-      "args": [
-        "--directory",
-        "D:\\projects\\flight-deals-mcp",
-        "run",
-        "flight-deals-mcp"
-      ],
-      "env": {
-        "FLIGHT_PROVIDER_MODE": "direct_mcp",
-        "FLYAI_API_KEY": "替换为你的正式 Key",
-        "FLYAI_MCP_URL": "https://flyai.open.fliggy.com/mcp"
-      }
-    }
-  }
-}
-```
-
-用下面的命令取得 `uv.exe` 的实际绝对路径：
+Codex 不使用上述 JSON；Codex 请使用前一节的 CLI 或 TOML。其他客户端的具体配置文件
+位置由客户端决定。换机器后用下面命令取得 `uv.exe` 的实际绝对路径：
 
 ```powershell
 (Get-Command uv).Source
 ```
 
-保存配置后完全退出并重启 MCP 客户端。客户端应只发现
-`find_flight_options` 和 `verify_flight_option` 两个工具。
+保存配置后完全退出并重启 MCP 客户端。客户端应只发现两个工具。
 
 ## 推荐使用方式
 
@@ -176,8 +221,8 @@ uv run flight-deals-mcp
 > 购买前用刚才的 `search_id` 和 `option_id` 重新核验。
 
 核验会重新访问数据源，不会把缓存中的旧价格冒充实时价格。随后仍要自行打开最新
-HTTPS 购买链接，确认乘机人适用条件、航班、日期、机场、行李、退改规则和总价，再
-决定是否购买。
+HTTPS 购买链接，确认报价适用于 1 名成人，并核对航班、日期、机场、经济舱、行李、
+退改规则和总价，再决定是否购买。上游没有乘客人数入参，所以这一步不能省略。
 
 ## 数据与缓存在哪里
 
@@ -186,9 +231,9 @@ HTTPS 购买链接，确认乘机人适用条件、航班、日期、机场、�
   `src\flight_deals_mcp\data\onward_destinations.json`。
 - 搜索快照使用 SQLite，默认写到**进程工作目录**下的
   `.local\flight-deals.db`。
-- 上面的配置通过 `uv --directory D:\projects\flight-deals-mcp` 固定工作目录，因此
-  示例缓存位置为
-  `D:\projects\flight-deals-mcp\.local\flight-deals.db`。
+- 上面的 Codex TOML 通过 `cwd`、CLI/JSON 通过
+  `uv --directory D:\董鹏超\flight-deals-mcp` 固定工作目录，因此当前缓存位置为
+  `D:\董鹏超\flight-deals-mcp\.local\flight-deals.db`。
 - 普通搜索缓存默认有效 5 分钟；过期快照只用于购买前核验时定位旧方案和比较变化，
   当前报价仍会重新查询。
 
@@ -199,8 +244,8 @@ HTTPS 购买链接，确认乘机人适用条件、航班、日期、机场、�
 
 ### 客户端提示找不到 `uv`
 
-运行 `(Get-Command uv).Source`，把输出的绝对路径复制到 JSON 的 `command`。确认该
-文件存在，保存后重启客户端。
+运行 `(Get-Command uv).Source`，把输出的绝对路径复制到 TOML 或 JSON 的 `command`，
+或 Codex CLI 命令的可执行文件位置。确认该文件存在，保存后重启客户端。
 
 ### 提示 `flyai CLI is not installed`
 
@@ -216,19 +261,20 @@ Get-Command flyai
 
 ### 提示 `FLYAI_API_KEY is required`
 
-你选择了 `direct_mcp`。请配置正式 Key；若只是本地体验，把模式改回
-`official_cli` 并安装官方 CLI。
+你选择了实验性的 `direct_mcp`。若必须试验该路径，请配置正式 Key；首选做法是改回
+`official_cli`，安装官方 CLI，再运行
+`flyai config set FLYAI_API_KEY $env:FLYAI_API_KEY`。
 
 ### 没有结果、只有部分策略或发生超时
 
-先看 `coverage` 和 `warnings`。体验模式可能有额度、能力或稳定性限制；上游无结果
-只表示“当前数据源未发现”，不代表市场上不存在。可以缩小日期浮动、稍后重试，或在
-有正式 Key 时改用 `direct_mcp`。
+先看 `coverage` 和 `warnings`。免 Key 体验可能有额度、能力或稳定性限制；上游无
+结果只表示“当前数据源未发现”，不代表市场上不存在。可以缩小日期浮动、稍后重试，
+或按官方推荐为 `official_cli` 配置正式 Key。
 
 ### 修改配置后仍使用旧环境变量
 
-MCP 客户端通常只在启动 Server 时读取 `env`。保存 JSON 后彻底退出客户端，再重新
-打开。不要只关闭一个聊天窗口。
+MCP 客户端通常只在启动 Server 时读取 `env`。保存 TOML/JSON 或修改 Codex MCP 注册
+后彻底退出客户端，再重新打开。不要只关闭一个聊天窗口。
 
 ### SQLite 被占用或缓存异常
 
@@ -252,7 +298,8 @@ uv run pytest tests/test_acceptance.py -v
 ```
 
 构建产物会出现在 `dist`。人工路线核对模板与当前执行状态见
-`docs\acceptance\manual-route-matrix.md`。
+`docs\acceptance\manual-route-matrix.md`。自动化命令通过并不改变其中 24 行均待人工
+核对的状态，也不表示已通过生产验收。
 
 ## 安全与隐私
 

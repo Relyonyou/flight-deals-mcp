@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import re
+import tomllib
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -23,6 +27,8 @@ from flight_deals_mcp.server import create_server
 from flight_deals_mcp.services.verification_service import VerificationService
 from flight_deals_mcp.settings import Settings
 from flight_deals_mcp.storage.cache import SearchCache
+
+PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def make_request(**changes: object) -> SearchRequest:
@@ -53,7 +59,7 @@ async def test_mcp_surface_contains_exactly_search_and_prepurchase_verification(
 
 
 @pytest.mark.asyncio
-async def test_search_tool_exposes_only_fixed_mvp_scope_inputs():
+async def test_search_tool_exposes_supported_scope_without_passenger_count():
     server = create_server(object(), object())  # type: ignore[arg-type]
 
     async with create_connected_server_and_client_session(server) as session:
@@ -78,6 +84,49 @@ async def test_search_tool_exposes_only_fixed_mvp_scope_inputs():
         "phone",
         "payment",
     } & set(search_tool.inputSchema["properties"])
+
+
+def _fenced_blocks(markdown: str, language: str) -> list[str]:
+    """提取指定语言的 Markdown 围栏代码块。"""
+    return re.findall(rf"```{language}\s*\n(.*?)\n```", markdown, flags=re.DOTALL)
+
+
+def test_readme_has_valid_codex_toml_with_real_paths_and_safe_timeouts():
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    blocks = _fenced_blocks(readme, "toml")
+
+    assert len(blocks) == 1
+    config = tomllib.loads(blocks[0])
+    server = config["mcp_servers"]["flight-deals"]
+    assert server["command"] == r"C:\Users\Administrator\.local\bin\uv.exe"
+    assert server["cwd"] == r"D:\董鹏超\flight-deals-mcp"
+    assert server["args"] == ["run", "flight-deals-mcp"]
+    assert server["startup_timeout_sec"] > 60
+    assert server["tool_timeout_sec"] > 60
+    assert server["env"] == {"FLIGHT_PROVIDER_MODE": "official_cli"}
+
+
+def test_readme_generic_client_json_is_valid_and_not_described_as_codex_config():
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    blocks = _fenced_blocks(readme, "json")
+
+    assert blocks
+    for block in blocks:
+        assert "mcpServers" in json.loads(block)
+    assert "Codex 不使用上述 JSON" in readme
+
+
+def test_docs_mark_manual_acceptance_pending_and_provider_paths_accurately():
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    matrix = (
+        PROJECT_ROOT / "docs" / "acceptance" / "manual-route-matrix.md"
+    ).read_text(encoding="utf-8")
+
+    assert "flyai config set FLYAI_API_KEY" in readme
+    assert "`direct_mcp` 是实验性、未实测" in readme
+    assert "不提供乘客人数参数" in readme
+    assert "未通过生产验收" in readme
+    assert "人工验收仍待执行" in matrix
 
 
 def test_search_request_schema_contains_no_identity_booking_or_payment_fields():
