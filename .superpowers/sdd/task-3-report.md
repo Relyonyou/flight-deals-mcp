@@ -290,3 +290,95 @@ All checks passed!
   `communicate()` 的有限等待。
 - 所有身份匹配使用统一 helper，OFFICIAL 与 HIDDEN_CITY 共享相同序列唯一匹配
   路径；SELF_TRANSFER 额外施加一票一段约束。
+
+## 第二轮审查修复
+
+### 修复内容
+
+- MCP `health_check()` 不再使用固定日期。新增 `_current_china_date()`，通过标准库
+  固定 UTC+08:00 取得中国本地日期，查询日始终为当前日期加 7 天，不依赖 IANA
+  tzdata。业务 `status: 0` 且 `itemList: []` 仍表示 provider 健康。
+- 所有成功复验结果均清空随价格/时刻变化而失效的
+  `baseline_savings_cny` 与 `score`。
+- SELF_TRANSFER 每次复验后重建风险：
+  `risk_level=MEDIUM`，基础原因固定为“两张独立机票没有联程保护”和
+  “托运行李可能需要重新办理”；若新航段产生换机场，再追加
+  “行程需要更换机场”。旧风险列表不会泄漏到刷新结果。
+- OFFICIAL 使用刷新候选的风险等级、原因与行李兼容字段；HIDDEN_CITY 则保留原
+  方案的结构性风险等级、原因与 `checked_baggage_compatible`，同时采用候选的新
+  价格、时刻和其他报价字段。
+- Windows `taskkill` 完成后检查 returncode；非零时 warning 记录 stderr，并调用
+  原进程 `kill()` 兜底。原 CLI 的后续回收仍沿用有限 timeout，不会永久等待。
+
+### RED 7：动态健康日期、复验派生字段与 taskkill 兜底
+
+命令：
+
+```powershell
+$env:UV_CACHE_DIR='D:\董鹏超\flight-deals-mcp\.uv-cache'
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest `
+  tests/test_flyai_mcp.py::test_mcp_health_check_uses_dynamic_future_china_date_and_empty_success `
+  tests/test_flyai_cli.py::test_self_transfer_refresh_rebuilds_risk_and_clears_derived_scores `
+  tests/test_flyai_cli.py::test_official_verification_allows_same_day_time_update `
+  tests/test_flyai_cli.py::test_hidden_city_verification_preserves_strategy_after_unique_match `
+  tests/test_flyai_cli.py::test_cli_taskkill_failure_logs_stderr_and_falls_back_to_parent_kill -v
+```
+
+关键输出：
+
+```text
+collected 5 items
+5 failed
+AssertionError: assert '2026-08-12' == '2031-01-09'
+AssertionError: assert Decimal('88') is None
+AssertionError: assert Decimal('50') is None
+AssertionError: assert Decimal('60') is None
+AssertionError: assert False is True
+```
+
+五个失败分别证明旧实现固定健康日期、SELF_TRANSFER/官方/隐藏城市仍保留失效
+派生字段，以及 taskkill 非零没有 fallback kill。
+
+### GREEN 7：第二轮精确回归
+
+同一命令修复后输出：
+
+```text
+5 passed in 0.52s
+```
+
+### 第二轮最终验证
+
+命令：
+
+```powershell
+$env:UV_CACHE_DIR='D:\董鹏超\flight-deals-mcp\.uv-cache'
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest tests/test_flyai_cli.py tests/test_flyai_mcp.py -q
+& 'C:\Users\Administrator\.local\bin\uv.exe' run pytest -v
+& 'C:\Users\Administrator\.local\bin\uv.exe' run ruff check src tests
+& 'C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\native\git\cmd\git.exe' diff --check
+```
+
+关键输出：
+
+```text
+48 passed in 16.52s
+85 passed in 16.63s
+All checks passed!
+```
+
+`diff --check` 退出码为 0。
+
+### 第二轮自审
+
+- 时钟注入仅暴露私有日期边界，生产逻辑仍使用真实固定 UTC+08:00 当前日期；测试
+  patch helper 后明确断言 `2031-01-02 + 7 天 = 2031-01-09`。
+- 健康检查只判断协议/业务可用性，不依赖测试日期是否存在真实库存，因此空成功
+  列表仍为健康。
+- SELF_TRANSFER 风险列表从固定 MVP 原因重新创建，换机场由刷新航段重新计算，
+  不会保留旧 score、savings 或风险原因。
+- HIDDEN_CITY 只保留原方案的结构性风险字段；价格、航段和观测时间仍来自唯一刷新
+  候选。OFFICIAL 不继承原方案的旧风险。
+- taskkill 非零测试只使用进程边界替身，验证 stderr warning 与 fallback kill，
+  不会杀死测试进程。
+- 未修改路线生成、缓存、server 或 Task 4+ 行为。

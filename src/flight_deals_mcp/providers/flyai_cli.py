@@ -72,7 +72,7 @@ class FlyAICliProvider:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            await asyncio.wait_for(
+            _, taskkill_stderr = await asyncio.wait_for(
                 taskkill.communicate(),
                 timeout=self._cleanup_timeout_seconds,
             )
@@ -85,6 +85,19 @@ class FlyAICliProvider:
                 )
             except TimeoutError:
                 logger.warning("taskkill did not exit after forced termination")
+            taskkill_stderr = b"taskkill timed out"
+
+        if taskkill.returncode:
+            detail = taskkill_stderr.decode("utf-8", errors="replace").strip()
+            logger.warning(
+                "taskkill failed for PID %s: %s",
+                process.pid,
+                detail,
+            )
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
 
     async def _run(self, *args: str) -> tuple[int, bytes, bytes]:
         """运行一次官方 CLI，并在超时后终止子进程。"""

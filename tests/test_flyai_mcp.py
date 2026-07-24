@@ -391,6 +391,30 @@ async def test_mcp_health_check_requires_business_success(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+async def test_mcp_health_check_uses_dynamic_future_china_date_and_empty_success(
+    monkeypatch,
+):
+    provider = FlyAIMcpProvider(make_settings())
+    calls = []
+
+    async def fake_call(name, arguments):
+        calls.append((name, arguments))
+        return {"status": 0, "message": "success", "data": {"itemList": []}}
+
+    monkeypatch.setattr(provider, "_call", fake_call)
+    monkeypatch.setattr(
+        "flight_deals_mcp.providers.flyai_mcp._current_china_date",
+        lambda: date(2031, 1, 2),
+        raising=False,
+    )
+
+    healthy = await provider.health_check()
+
+    assert healthy is True
+    assert calls[0][1]["depDate"] == "2031-01-09"
+
+
+@pytest.mark.asyncio
 async def test_mcp_health_check_logs_expected_transport_failure(monkeypatch, caplog):
     provider = FlyAIMcpProvider(make_settings())
 

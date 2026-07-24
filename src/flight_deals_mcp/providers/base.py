@@ -8,8 +8,15 @@ from flight_deals_mcp.domain.models import (
     FlightOption,
     FlightSearchQuery,
     FlightSegment,
+    RiskLevel,
     StrategyType,
 )
+
+SELF_TRANSFER_RISK_REASONS = [
+    "两张独立机票没有联程保护",
+    "托运行李可能需要重新办理",
+]
+AIRPORT_CHANGE_RISK_REASON = "行程需要更换机场"
 
 
 class FlightProvider(Protocol):
@@ -109,6 +116,13 @@ async def verify_via_search(
             ).total_seconds()
             // 60
         )
+        requires_airport_change = any(
+            previous.destination_airport != current.origin_airport
+            for previous, current in pairwise(current_segments)
+        )
+        risk_reasons = [*SELF_TRANSFER_RISK_REASONS]
+        if requires_airport_change:
+            risk_reasons.append(AIRPORT_CHANGE_RISK_REASON)
         return option.model_copy(
             update={
                 "segments": current_segments,
@@ -118,15 +132,16 @@ async def verify_via_search(
                     (part.total_price_cny for part in current_parts),
                     start=option.total_price_cny * 0,
                 ),
+                "baseline_savings_cny": None,
                 "total_duration_minutes": total_duration_minutes,
-                "requires_airport_change": any(
-                    previous.destination_airport != current.origin_airport
-                    for previous, current in pairwise(current_segments)
-                ),
+                "requires_airport_change": requires_airport_change,
+                "risk_level": RiskLevel.MEDIUM,
+                "risk_reasons": risk_reasons,
                 "purchase_links": [
                     link for part in current_parts for link in part.purchase_links
                 ],
                 "observed_at": max(part.observed_at for part in current_parts),
+                "score": None,
             }
         )
 
@@ -149,10 +164,18 @@ async def verify_via_search(
     ]
     if len(matches) != 1:
         return None
-    return matches[0].model_copy(
-        update={
-            "option_id": option.option_id,
-            "strategy_type": option.strategy_type,
-            "true_destination": option.true_destination,
-        }
-    )
+    update = {
+        "option_id": option.option_id,
+        "strategy_type": option.strategy_type,
+        "true_destination": option.true_destination,
+        "baseline_savings_cny": None,
+        "score": None,
+    }
+    if option.strategy_type is StrategyType.HIDDEN_CITY:
+        # 隐藏城市风险来自票务结构，不能被低风险的官方候选覆盖。
+        update.update(
+            risk_level=option.risk_level,
+            risk_reasons=[*option.risk_reasons],
+            checked_baggage_compatible=option.checked_baggage_compatible,
+        )
+    return matches[0].model_copy(update=update)

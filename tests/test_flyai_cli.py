@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from flight_deals_mcp.domain.models import FlightSearchQuery, StrategyType
+from flight_deals_mcp.domain.models import (
+    FlightSearchQuery,
+    RiskLevel,
+    StrategyType,
+)
 from flight_deals_mcp.providers.base import verify_via_search
 from flight_deals_mcp.providers.flyai_cli import FlyAICliProvider
 from flight_deals_mcp.providers.normalizer import normalize_flyai
@@ -356,6 +360,43 @@ async def test_cli_timeout_terminates_windows_process_tree_and_bounds_cleanup(
 
 
 @pytest.mark.asyncio
+async def test_cli_taskkill_failure_logs_stderr_and_falls_back_to_parent_kill(
+    monkeypatch,
+    caplog,
+):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+
+    class SearchProcess:
+        pid = 4321
+
+        def __init__(self):
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+    class FailedTaskkillProcess:
+        returncode = 1
+
+        async def communicate(self):
+            return b"", b"Access is denied"
+
+    process = SearchProcess()
+
+    async def fake_subprocess(*args, **kwargs):
+        return FailedTaskkillProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with caplog.at_level("WARNING"):
+        await provider._terminate_process_tree(process)
+
+    assert process.killed is True
+    assert "Access is denied" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_cli_health_check_resolves_command_name(monkeypatch):
     provider = FlyAICliProvider(executable="flyai.cmd")
     monkeypatch.setattr(
@@ -532,6 +573,62 @@ async def test_self_transfer_recomputes_fields_from_updated_segments(option_fact
 
 
 @pytest.mark.asyncio
+async def test_self_transfer_refresh_rebuilds_risk_and_clears_derived_scores(
+    option_factory,
+):
+    first = option_factory(
+        "北京",
+        "武汉",
+        "08:00",
+        "10:00",
+        "300",
+        origin_airport="PKX",
+        destination_airport="WUH-A",
+        flight_number="JD1001",
+    )
+    second = option_factory(
+        "武汉",
+        "杭州",
+        "13:00",
+        "15:00",
+        "200",
+        origin_airport="WUH-B",
+        destination_airport="HGH",
+        flight_number="JD1002",
+    )
+    original = first.model_copy(
+        update={
+            "strategy_type": StrategyType.SELF_TRANSFER,
+            "true_destination": "杭州",
+            "ticketed_destination": "杭州",
+            "segments": [*first.segments, *second.segments],
+            "ticket_count": 2,
+            "baseline_savings_cny": Decimal(88),
+            "score": Decimal("9.5"),
+            "risk_level": RiskLevel.LOW,
+            "risk_reasons": ["过期风险"],
+            "requires_airport_change": False,
+        }
+    )
+
+    async def search(query):
+        return [first] if query.destination_city == "武汉" else [second]
+
+    verified = await verify_via_search(search, original)
+
+    assert verified is not None
+    assert verified.baseline_savings_cny is None
+    assert verified.score is None
+    assert verified.risk_level is RiskLevel.MEDIUM
+    assert verified.risk_reasons == [
+        "两张独立机票没有联程保护",
+        "托运行李可能需要重新办理",
+        "行程需要更换机场",
+    ]
+    assert verified.requires_airport_change is True
+
+
+@pytest.mark.asyncio
 async def test_official_verification_allows_same_day_time_update(option_factory):
     original = option_factory(
         "北京",
@@ -548,6 +645,21 @@ async def test_official_verification_allows_same_day_time_update(option_factory)
         "11:00",
         "320",
         flight_number="JD1001",
+    ).model_copy(
+        update={
+            "baseline_savings_cny": Decimal(50),
+            "score": Decimal("8.8"),
+            "risk_level": RiskLevel.LOW,
+            "risk_reasons": [],
+        }
+    )
+    original = original.model_copy(
+        update={
+            "baseline_savings_cny": Decimal(30),
+            "score": Decimal("7.7"),
+            "risk_level": RiskLevel.HIGH,
+            "risk_reasons": ["过期风险"],
+        }
     )
 
     async def search(query):
@@ -558,6 +670,11 @@ async def test_official_verification_allows_same_day_time_update(option_factory)
     assert verified is not None
     assert verified.segments[0].departure_at.hour == 9
     assert verified.option_id == original.option_id
+    assert verified.total_price_cny == Decimal(320)
+    assert verified.baseline_savings_cny is None
+    assert verified.score is None
+    assert verified.risk_level is RiskLevel.LOW
+    assert verified.risk_reasons == []
 
 
 @pytest.mark.asyncio
@@ -609,6 +726,21 @@ async def test_hidden_city_verification_preserves_strategy_after_unique_match(
             "option_id": "hidden-option",
             "strategy_type": StrategyType.HIDDEN_CITY,
             "true_destination": "武汉",
+            "baseline_savings_cny": Decimal(80),
+            "score": Decimal("4.2"),
+            "risk_level": RiskLevel.HIGH,
+            "risk_reasons": ["隐藏城市行程不可托运行李"],
+            "checked_baggage_compatible": False,
+        }
+    )
+    current = current.model_copy(
+        update={
+            "total_price_cny": Decimal(330),
+            "baseline_savings_cny": Decimal(60),
+            "score": Decimal("8.1"),
+            "risk_level": RiskLevel.LOW,
+            "risk_reasons": [],
+            "checked_baggage_compatible": True,
         }
     )
     calls = []
@@ -623,6 +755,12 @@ async def test_hidden_city_verification_preserves_strategy_after_unique_match(
     assert verified.strategy_type is StrategyType.HIDDEN_CITY
     assert verified.true_destination == "武汉"
     assert verified.option_id == "hidden-option"
+    assert verified.total_price_cny == Decimal(330)
+    assert verified.baseline_savings_cny is None
+    assert verified.score is None
+    assert verified.risk_level is RiskLevel.HIGH
+    assert verified.risk_reasons == ["隐藏城市行程不可托运行李"]
+    assert verified.checked_baggage_compatible is False
     assert calls[0].transfer_city == "武汉"
 
 

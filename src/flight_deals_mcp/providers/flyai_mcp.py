@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -16,11 +17,17 @@ from flight_deals_mcp.providers.normalizer import normalize_flyai
 from flight_deals_mcp.settings import Settings
 
 OFFICIAL_FLYAI_MCP_URL = "https://flyai.open.fliggy.com/mcp"
+CHINA_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 logger = logging.getLogger(__name__)
 
 
 class FlyAIProviderError(RuntimeError):
     """表示可安全折叠为 provider 不可用的协议或上游错误。"""
+
+
+def _current_china_date() -> date:
+    """返回固定 UTC+08:00 下的当前中国本地日期。"""
+    return datetime.now(CHINA_TIMEZONE).date()
 
 
 def _official_endpoint(url: str) -> str:
@@ -126,7 +133,9 @@ class FlyAIMcpProvider:
                 {
                     "origin": "北京",
                     "destination": "杭州",
-                    "depDate": "2026-08-12",
+                    "depDate": (
+                        _current_china_date() + timedelta(days=7)
+                    ).isoformat(),
                     "limit": 1,
                 },
             )
