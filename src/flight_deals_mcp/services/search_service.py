@@ -13,6 +13,7 @@ from flight_deals_mcp.domain.models import (
     FlightOption,
     FlightSearchQuery,
     FlightSearchResult,
+    RiskLevel,
     SearchCoverage,
     SearchRequest,
     StrategyType,
@@ -28,6 +29,18 @@ from flight_deals_mcp.storage.cache import SearchCache
 
 _JobKind = Literal["baseline", "date", "self_transfer", "hidden_city"]
 MAX_PROVIDER_CONCURRENCY = 4
+_RISK_PRIORITY = {
+    RiskLevel.LOW: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.HIGH: 2,
+}
+_STRATEGY_PRIORITY = {
+    StrategyType.OFFICIAL: 0,
+    StrategyType.SAME_CITY_AIRPORT: 1,
+    StrategyType.DATE_FLEX: 2,
+    StrategyType.SELF_TRANSFER: 3,
+    StrategyType.HIDDEN_CITY: 4,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +123,11 @@ class SearchService:
         options: list[FlightOption] = []
         for option in values:
             if option.strategy_type is not StrategyType.OFFICIAL:
+                continue
+            if (
+                not option.segments
+                or option.segments[-1].destination_city != query.destination_city
+            ):
                 continue
             # 只有真实目的地出现在最后一段之前，才构成可在该城市结束行程的票务结构。
             if not any(
@@ -200,38 +218,137 @@ class SearchService:
         )
 
     @staticmethod
-    def _deduplicate(options: list[FlightOption]) -> list[FlightOption]:
-        """按完整方案指纹稳定去重，并保留标识碰撞下的不同航班。"""
-        unique: list[FlightOption] = []
-        seen: set[str] = set()
+    def _semantic_fingerprint(option: FlightOption) -> str:
+        """生成不受采集标识、时间、来源和购买链接影响的航班方案指纹。"""
+        payload = {
+            "true_destination": option.true_destination,
+            "ticketed_destination": option.ticketed_destination,
+            "ticket_count": option.ticket_count,
+            "segments": [
+                {
+                    "origin_city": segment.origin_city,
+                    "origin_airport": segment.origin_airport,
+                    "destination_city": segment.destination_city,
+                    "destination_airport": segment.destination_airport,
+                    "departure_at": segment.departure_at.astimezone(UTC).isoformat(),
+                    "arrival_at": segment.arrival_at.astimezone(UTC).isoformat(),
+                    "airline": segment.airline,
+                    "flight_number": segment.flight_number,
+                    "cabin": segment.cabin,
+                }
+                for segment in option.segments
+            ],
+            "total_price_cny": format(
+                option.total_price_cny.normalize(),
+                "f",
+            ),
+            "total_duration_minutes": option.total_duration_minutes,
+            "requires_airport_change": option.requires_airport_change,
+        }
+        return json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _representative_key(option: FlightOption) -> tuple[int, int, str]:
+        """在同一语义方案的不同标签中确定性选择低风险代表。"""
+        return (
+            _RISK_PRIORITY[option.risk_level],
+            _STRATEGY_PRIORITY[option.strategy_type],
+            option.option_id,
+        )
+
+    @classmethod
+    def _deduplicate(cls, options: list[FlightOption]) -> list[FlightOption]:
+        """按语义方案稳定去重，保留风险和策略优先级更高的代表。"""
+        representatives: dict[str, FlightOption] = {}
         for option in options:
-            payload = option.model_dump(mode="json")
-            payload.pop("baseline_savings_cny", None)
-            payload.pop("score", None)
-            fingerprint = json.dumps(
-                payload,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if fingerprint in seen:
-                continue
-            seen.add(fingerprint)
-            unique.append(option)
-        return unique
+            fingerprint = cls._semantic_fingerprint(option)
+            current = representatives.get(fingerprint)
+            if current is None or cls._representative_key(option) < cls._representative_key(
+                current
+            ):
+                representatives[fingerprint] = option
+        return [representatives[fingerprint] for fingerprint in sorted(representatives)]
+
+    @classmethod
+    def _unscored_sort_key(
+        cls,
+        option: FlightOption,
+    ) -> tuple[int, object, int, int, str, str]:
+        """为无基准候选提供不计算得分的确定性排序键。"""
+        return (
+            _RISK_PRIORITY[option.risk_level],
+            option.total_price_cny,
+            option.total_duration_minutes,
+            _STRATEGY_PRIORITY[option.strategy_type],
+            cls._semantic_fingerprint(option),
+            option.option_id,
+        )
+
+    @staticmethod
+    def _normalize_status(
+        coverage: SearchCoverage,
+        warnings: list[str],
+    ) -> tuple[SearchCoverage, list[str]]:
+        """稳定去重覆盖标签和警告，并消除自中转聚合状态矛盾。"""
+        completed = list(dict.fromkeys(coverage.completed))
+        failed = list(dict.fromkeys(coverage.failed))
+        skipped = list(dict.fromkeys(coverage.skipped))
+        if "self_transfer" in skipped:
+            completed = [label for label in completed if label != "self_transfer"]
+        return (
+            SearchCoverage(
+                completed=completed,
+                failed=failed,
+                skipped=skipped,
+            ),
+            list(dict.fromkeys(warnings)),
+        )
 
     async def find(self, request: SearchRequest) -> FlightSearchResult:
         """搜索并返回已完成结果；失败或超时只缩小覆盖范围，不抹掉成功项。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout_seconds
+        jobs: list[_SearchJob] = []
+        try:
+            return await self._find(request, jobs, deadline)
+        finally:
+            await self._settle_jobs(jobs)
+
+    @staticmethod
+    async def _settle_jobs(jobs: list[_SearchJob]) -> None:
+        """取消并等待所有未完成搜索，确保异常和取消不会遗留后台调用。"""
+        pending = [job.task for job in jobs if not job.task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _find(
+        self,
+        request: SearchRequest,
+        jobs: list[_SearchJob],
+        deadline: float,
+    ) -> FlightSearchResult:
+        loop = asyncio.get_running_loop()
         search_id = str(uuid.uuid4())
         coverage = SearchCoverage()
         warnings: list[str] = []
-        jobs: list[_SearchJob] = []
+        budget_exhausted = False
 
         date_queries = self.generator.date_queries(request)
         for query in date_queries:
             is_baseline = self._is_baseline_query(query, request)
             label = "baseline" if is_baseline else f"date:{query.departure_date.isoformat()}"
             strategy = StrategyType.OFFICIAL if is_baseline else StrategyType.DATE_FLEX
+            if loop.time() >= deadline:
+                budget_exhausted = True
+                coverage.skipped.append(label)
+                continue
             jobs.append(
                 _SearchJob(
                     label,
@@ -240,25 +357,47 @@ class SearchService:
                 )
             )
 
-        hubs = self.generator.self_transfer_hubs(request)
-        for hub in hubs:
-            jobs.append(
-                _SearchJob(
-                    f"self_transfer:{hub}",
-                    "self_transfer",
-                    asyncio.create_task(self._self_transfer_options(request, hub)),
+        hubs: list[str] = []
+        if loop.time() >= deadline:
+            budget_exhausted = True
+            coverage.skipped.append("self_transfer")
+        else:
+            hubs = self.generator.self_transfer_hubs(request)
+            for hub in hubs:
+                label = f"self_transfer:{hub}"
+                if loop.time() >= deadline:
+                    budget_exhausted = True
+                    coverage.skipped.append(label)
+                    coverage.skipped.append("self_transfer")
+                    continue
+                jobs.append(
+                    _SearchJob(
+                        label,
+                        "self_transfer",
+                        asyncio.create_task(self._self_transfer_options(request, hub)),
+                    )
                 )
-            )
 
-        hidden_queries = self.generator.hidden_city_queries(request)
-        for query in hidden_queries:
-            jobs.append(
-                _SearchJob(
-                    f"hidden_city:{query.destination_city}",
-                    "hidden_city",
-                    asyncio.create_task(self._hidden_city_options(query, request)),
+        hidden_queries: list[FlightSearchQuery] = []
+        if loop.time() >= deadline:
+            budget_exhausted = True
+            coverage.skipped.append("hidden_city")
+        else:
+            hidden_queries = self.generator.hidden_city_queries(request)
+            for query in hidden_queries:
+                label = f"hidden_city:{query.destination_city}"
+                if loop.time() >= deadline:
+                    budget_exhausted = True
+                    coverage.skipped.append(label)
+                    coverage.skipped.append("hidden_city")
+                    continue
+                jobs.append(
+                    _SearchJob(
+                        label,
+                        "hidden_city",
+                        asyncio.create_task(self._hidden_city_options(query, request)),
+                    )
                 )
-            )
 
         if not any(job.kind == "baseline" for job in jobs):
             coverage.skipped.append("baseline")
@@ -271,7 +410,7 @@ class SearchService:
         if tasks:
             _, pending = await asyncio.wait(
                 tasks,
-                timeout=self.timeout_seconds,
+                timeout=max(0, deadline - loop.time()),
             )
         else:
             pending = set()
@@ -281,6 +420,7 @@ class SearchService:
         baseline_options: list[FlightOption] = []
         failed_hubs = 0
         pending_hubs = 0
+        successful_hubs = 0
         for job in jobs:
             if job.task in pending:
                 coverage.skipped.append(job.label)
@@ -301,17 +441,21 @@ class SearchService:
             all_options.extend(values)
             if job.kind == "baseline":
                 baseline_options.extend(values)
+            elif job.kind == "self_transfer":
+                successful_hubs += 1
 
         if pending:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            budget_exhausted = True
+        if budget_exhausted:
             warnings.append(f"搜索达到 {self.timeout_seconds:g} 秒总预算，返回已完成的部分结果")
 
         if hubs:
             if pending_hubs:
                 coverage.skipped.append("self_transfer")
-            else:
+            elif successful_hubs:
                 coverage.completed.append("self_transfer")
             if failed_hubs:
                 coverage.failed.append(f"self_transfer:{failed_hubs}_hub_queries")
@@ -319,7 +463,10 @@ class SearchService:
             warnings.append("部分搜索失败，覆盖范围已在 coverage.failed 中列明")
 
         baseline_candidates = [
-            option for option in baseline_options if self._baseline_candidate(option, request)
+            safe
+            for option in baseline_options
+            if self._baseline_candidate(option, request)
+            and (safe := apply_risk(option, request)) is not None
         ]
         baseline = min(
             baseline_candidates,
@@ -365,7 +512,10 @@ class SearchService:
             warnings.append(
                 "当前数据源未返回原始日期与城市的官方基准报价，候选未计算节省额或排名分"
             )
-            options = deduplicated[:10]
+            options = sorted(
+                deduplicated,
+                key=self._unscored_sort_key,
+            )[:10]
         else:
             options = rank_options(
                 deduplicated,
@@ -373,6 +523,7 @@ class SearchService:
                 request,
             )[:10]
 
+        coverage, warnings = self._normalize_status(coverage, warnings)
         result = FlightSearchResult(
             search_id=search_id,
             coverage=coverage,
@@ -381,9 +532,28 @@ class SearchService:
             warnings=warnings,
             searched_at=datetime.now(UTC),
         )
-        await self.cache.put_raw(
-            search_id,
-            request.model_dump_json(),
-            result.model_dump_json(),
-        )
+        remaining = deadline - loop.time()
+        try:
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                await self.cache.put_raw(
+                    search_id,
+                    request.model_dump_json(),
+                    result.model_dump_json(),
+                )
+        except TimeoutError:
+            if "cache" not in coverage.failed:
+                coverage.failed.append("cache")
+            warning = "搜索总预算已耗尽，结果缓存写入失败"
+            if warning not in warnings:
+                warnings.append(warning)
+            result = result.model_copy(update={"coverage": coverage, "warnings": warnings})
+        except Exception:  # noqa: BLE001 - 缓存属于可降级边界，普通写入异常不能丢搜索结果。
+            if "cache" not in coverage.failed:
+                coverage.failed.append("cache")
+            warning = "搜索结果缓存写入失败，已直接返回实时搜索结果"
+            if warning not in warnings:
+                warnings.append(warning)
+            result = result.model_copy(update={"coverage": coverage, "warnings": warnings})
         return result

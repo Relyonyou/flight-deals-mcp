@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -69,6 +71,57 @@ class StaticGenerator:
         return list(self.hidden)
 
 
+class ExplodingGenerator(StaticGenerator):
+    """在指定候选生成阶段抛错，用于验证已创建任务会被收束。"""
+
+    def __init__(self, failure_stage: str) -> None:
+        super().__init__(hubs=["上海"])
+        self.failure_stage = failure_stage
+
+    def self_transfer_hubs(self, request: SearchRequest) -> list[str]:
+        """按测试配置在自中转候选阶段失败。"""
+        if self.failure_stage == "self_transfer":
+            raise RuntimeError("self-transfer generator failure")
+        return super().self_transfer_hubs(request)
+
+    def hidden_city_queries(
+        self,
+        request: SearchRequest,
+    ) -> list[FlightSearchQuery]:
+        """按测试配置在隐藏城市候选阶段失败。"""
+        if self.failure_stage == "hidden_city":
+            raise RuntimeError("hidden-city generator failure")
+        return super().hidden_city_queries(request)
+
+
+class SlowDateGenerator(StaticGenerator):
+    """在首个同步候选阶段耗尽预算，并记录后续阶段是否仍被调用。"""
+
+    def __init__(self, delay_seconds: float) -> None:
+        super().__init__()
+        self.delay_seconds = delay_seconds
+        self.self_transfer_calls = 0
+        self.hidden_calls = 0
+
+    def date_queries(self, request: SearchRequest) -> list[FlightSearchQuery]:
+        """阻塞到预算耗尽后返回原始日期查询。"""
+        time.sleep(self.delay_seconds)
+        return super().date_queries(request)
+
+    def self_transfer_hubs(self, request: SearchRequest) -> list[str]:
+        """记录预算耗尽后不应发生的自中转生成调用。"""
+        self.self_transfer_calls += 1
+        return super().self_transfer_hubs(request)
+
+    def hidden_city_queries(
+        self,
+        request: SearchRequest,
+    ) -> list[FlightSearchQuery]:
+        """记录预算耗尽后不应发生的隐藏城市生成调用。"""
+        self.hidden_calls += 1
+        return super().hidden_city_queries(request)
+
+
 class ControlledProvider:
     """以真实异步等待记录搜索并发，并按查询返回可控结果。"""
 
@@ -107,6 +160,42 @@ class ControlledProvider:
     async def health_check(self) -> bool:
         """满足 Provider 协议并报告测试数据源可用。"""
         return True
+
+
+class FailingCache:
+    """模拟普通缓存写入故障。"""
+
+    async def put_raw(
+        self,
+        search_id: str,
+        request_json: str,
+        result_json: str,
+    ) -> None:
+        """始终报告缓存不可用。"""
+        raise RuntimeError("simulated cache failure")
+
+
+class SlowCache:
+    """模拟可取消的慢缓存写入。"""
+
+    def __init__(self, delay_seconds: float = 1) -> None:
+        self.delay_seconds = delay_seconds
+        self.active = 0
+        self.started = asyncio.Event()
+
+    async def put_raw(
+        self,
+        search_id: str,
+        request_json: str,
+        result_json: str,
+    ) -> None:
+        """等待指定时长，并在取消时可靠清理活动计数。"""
+        self.active += 1
+        self.started.set()
+        try:
+            await asyncio.sleep(self.delay_seconds)
+        finally:
+            self.active -= 1
 
 
 def _request(
@@ -160,6 +249,22 @@ def _hidden_query(destination: str = "武汉") -> FlightSearchQuery:
     )
 
 
+async def _cancel_new_tasks(
+    tasks_before: set[asyncio.Task[Any]],
+) -> list[asyncio.Task[Any]]:
+    """清理失败实现可能遗留的测试任务，并返回清理前仍未完成的任务。"""
+    current = asyncio.current_task()
+    leaked = [
+        task
+        for task in asyncio.all_tasks()
+        if task is not current and task not in tasks_before and not task.done()
+    ]
+    for task in leaked:
+        task.cancel()
+    await asyncio.gather(*leaked, return_exceptions=True)
+    return leaked
+
+
 def test_search_result_models_preserve_coverage_and_baseline(option_factory):
     """搜索结果应显式携带覆盖范围、基准与搜索时间。"""
     assert hasattr(models, "SearchCoverage")
@@ -182,6 +287,55 @@ def test_search_result_models_preserve_coverage_and_baseline(option_factory):
 
     assert result.coverage == coverage
     assert result.baseline is baseline
+
+
+@pytest.mark.asyncio
+async def test_cancelling_find_settles_all_provider_jobs(tmp_path):
+    """调用方取消 find 时，服务必须取消并等待全部 Provider 调用后再传播取消。"""
+    provider = ControlledProvider(delay_seconds=1)
+    service = _service(
+        provider,
+        StaticGenerator(hubs=["上海"], hidden=[_hidden_query()]),
+        SearchCache(tmp_path / "cache.db"),
+    )
+    tasks_before = set(asyncio.all_tasks())
+    find_task = asyncio.create_task(service.find(_request(preference=RiskPreference.EXPLORATORY)))
+    while provider.active == 0:
+        await asyncio.sleep(0)
+
+    find_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await find_task
+    active_after_cancel = provider.active
+    leaked = await _cancel_new_tasks(tasks_before)
+
+    assert active_after_cancel == 0
+    assert leaked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["self_transfer", "hidden_city"])
+async def test_generator_failure_settles_already_created_jobs(
+    failure_stage,
+    tmp_path,
+):
+    """后续候选生成失败时，先前创建的搜索任务必须全部取消并等待结束。"""
+    provider = ControlledProvider(delay_seconds=1)
+    service = _service(
+        provider,
+        ExplodingGenerator(failure_stage),
+        SearchCache(tmp_path / "cache.db"),
+    )
+    tasks_before = set(asyncio.all_tasks())
+
+    with pytest.raises(RuntimeError, match="generator failure"):
+        await service.find(_request())
+    await asyncio.sleep(0)
+    active_after_failure = provider.active
+    leaked = await _cancel_new_tasks(tasks_before)
+
+    assert active_after_failure == 0
+    assert leaked == []
 
 
 @pytest.mark.asyncio
@@ -393,6 +547,8 @@ async def test_failed_hub_waits_for_both_provider_calls_to_settle(
     assert provider.active == 0
     assert "self_transfer:上海" in result.coverage.failed
     assert "self_transfer:1_hub_queries" in result.coverage.failed
+    assert "self_transfer" not in result.coverage.completed
+    assert "self_transfer" not in result.coverage.skipped
 
 
 @pytest.mark.asyncio
@@ -503,6 +659,30 @@ async def test_baseline_is_lowest_original_official_and_other_airport_is_classif
 
 
 @pytest.mark.asyncio
+async def test_baseline_excludes_options_over_max_duration(option_factory, tmp_path):
+    """超过最长时长的低价官方票不能成为基准或污染后续节省额。"""
+    too_long = option_factory.official(price="650", duration=500).model_copy(
+        update={"option_id": "cheap-but-too-long"}
+    )
+    valid = option_factory.official(price="700", duration=120).model_copy(
+        update={"option_id": "valid-baseline"}
+    )
+    provider = ControlledProvider({_query_key(_baseline_query()): [too_long, valid]})
+    service = _service(
+        provider,
+        StaticGenerator(),
+        SearchCache(tmp_path / "cache.db"),
+    )
+
+    result = await service.find(_request(max_duration_hours=4))
+
+    assert result.baseline is not None
+    assert result.baseline.option_id == "valid-baseline"
+    assert [option.option_id for option in result.options] == ["valid-baseline"]
+    assert result.options[0].baseline_savings_cny == 0
+
+
+@pytest.mark.asyncio
 async def test_options_are_stably_deduplicated_and_limited_to_ten(
     option_factory,
     tmp_path,
@@ -566,6 +746,98 @@ async def test_deduplication_keeps_distinct_flights_when_option_ids_collide(
 
 
 @pytest.mark.asyncio
+async def test_semantic_deduplication_ignores_collection_metadata_and_prefers_strategy(
+    option_factory,
+    tmp_path,
+):
+    """同一实际方案跨策略和采集元数据变化时，只保留确定性的低风险代表。"""
+    baseline_query = _baseline_query()
+    flex_query = _baseline_query(departure_date=QUERY_DATE + timedelta(days=1))
+    official = option_factory.official(price="600", duration=120).model_copy(
+        update={"option_id": "official-representative"}
+    )
+    metadata_variant = FlightOption.model_validate(
+        {
+            **official.model_dump(),
+            "option_id": "date-copy",
+            "purchase_links": ["https://other.example/buy"],
+            "source": "other-provider",
+            "observed_at": official.observed_at + timedelta(minutes=1),
+            "total_price_cny": Decimal("600.0"),
+            "segments": [
+                segment.model_copy(
+                    update={
+                        "departure_at": segment.departure_at.astimezone(UTC),
+                        "arrival_at": segment.arrival_at.astimezone(UTC),
+                    }
+                )
+                for segment in official.segments
+            ],
+        }
+    )
+    responses = {
+        _query_key(baseline_query): [official],
+        _query_key(flex_query): [metadata_variant],
+    }
+    first_service = _service(
+        ControlledProvider(responses),
+        StaticGenerator(dates=[baseline_query, flex_query]),
+        SearchCache(tmp_path / "first.db"),
+    )
+    reverse_service = _service(
+        ControlledProvider(responses),
+        StaticGenerator(dates=[flex_query, baseline_query]),
+        SearchCache(tmp_path / "reverse.db"),
+    )
+
+    first = await first_service.find(_request())
+    reverse = await reverse_service.find(_request())
+
+    assert [option.option_id for option in first.options] == ["official-representative"]
+    assert [option.option_id for option in reverse.options] == ["official-representative"]
+    assert first.options[0].strategy_type is StrategyType.OFFICIAL
+    assert reverse.options[0].strategy_type is StrategyType.OFFICIAL
+
+
+@pytest.mark.asyncio
+async def test_missing_baseline_sorts_deterministically_before_top_ten(
+    option_factory,
+    tmp_path,
+):
+    """无基准时按稳定语义键排序后截取前十，不能依赖 Provider 输入顺序。"""
+    flex_query = _baseline_query(departure_date=QUERY_DATE + timedelta(days=1))
+    candidates = [
+        option_factory.official(
+            price=str(600 + index),
+            duration=120 + index,
+        ).model_copy(update={"option_id": f"candidate-{index:02d}"})
+        for index in range(12)
+    ]
+    dates = [_baseline_query(), flex_query]
+    first_service = _service(
+        ControlledProvider({_query_key(flex_query): candidates}),
+        StaticGenerator(dates=dates),
+        SearchCache(tmp_path / "first.db"),
+    )
+    reverse_service = _service(
+        ControlledProvider({_query_key(flex_query): list(reversed(candidates))}),
+        StaticGenerator(dates=dates),
+        SearchCache(tmp_path / "reverse.db"),
+    )
+
+    first = await first_service.find(_request())
+    reverse = await reverse_service.find(_request())
+
+    expected_ids = [f"candidate-{index:02d}" for index in range(10)]
+    assert first.baseline is None
+    assert reverse.baseline is None
+    assert [option.option_id for option in first.options] == expected_ids
+    assert [option.option_id for option in reverse.options] == expected_ids
+    assert all(option.score is None for option in first.options)
+    assert all(option.baseline_savings_cny is None for option in first.options)
+
+
+@pytest.mark.asyncio
 async def test_search_writes_request_and_result_json_snapshot(
     option_factory,
     tmp_path,
@@ -588,6 +860,103 @@ async def test_search_writes_request_and_result_json_snapshot(
     assert result_payload["search_id"] == result.search_id
     assert result_payload["coverage"] == result.coverage.model_dump(mode="json")
     assert set(request_payload) == set(SearchRequest.model_fields)
+
+
+@pytest.mark.asyncio
+async def test_cache_failure_is_reported_without_losing_search_result(
+    option_factory,
+):
+    """普通缓存异常只降低覆盖范围，不能丢弃已经得到的搜索结果。"""
+    baseline = option_factory.official(price="700", duration=120)
+    provider = ControlledProvider({_query_key(_baseline_query()): [baseline]})
+    service = _service(provider, StaticGenerator(), FailingCache())
+
+    result = await service.find(_request())
+
+    assert result.baseline is not None
+    assert result.baseline.option_id == baseline.option_id
+    assert "cache" in result.coverage.failed
+    assert any("缓存" in warning and "失败" in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_slow_cache_shares_find_deadline_and_degrades_to_result(
+    option_factory,
+):
+    """缓存写入与 Provider 共用总预算，超时后应迅速降级返回实时结果。"""
+    baseline = option_factory.official(price="700", duration=120)
+    provider = ControlledProvider({_query_key(_baseline_query()): [baseline]})
+    cache = SlowCache(delay_seconds=0.2)
+    service = _service(
+        provider,
+        StaticGenerator(),
+        cache,
+        timeout_seconds=0.03,
+    )
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+
+    result = await service.find(_request())
+
+    elapsed = loop.time() - started_at
+    assert elapsed < 0.15
+    assert result.baseline is not None
+    assert result.baseline.option_id == baseline.option_id
+    assert "cache" in result.coverage.failed
+    assert any("缓存" in warning and "预算" in warning for warning in result.warnings)
+    assert cache.active == 0
+
+
+@pytest.mark.asyncio
+async def test_exhausted_deadline_skips_unstarted_strategies_and_cache(
+    option_factory,
+):
+    """同步候选阶段耗尽预算后，不再启动 Provider、后续策略或缓存写入。"""
+    provider = ControlledProvider(
+        {_query_key(_baseline_query()): [option_factory.official(price="700", duration=120)]}
+    )
+    generator = SlowDateGenerator(delay_seconds=0.04)
+    cache = SlowCache()
+    service = _service(
+        provider,
+        generator,
+        cache,
+        timeout_seconds=0.02,
+    )
+
+    result = await service.find(_request())
+
+    assert provider.seen == []
+    assert generator.self_transfer_calls == 0
+    assert generator.hidden_calls == 0
+    assert "baseline" in result.coverage.skipped
+    assert "self_transfer" in result.coverage.skipped
+    assert "hidden_city" in result.coverage.skipped
+    assert "cache" in result.coverage.failed
+    assert cache.active == 0
+    assert len(result.warnings) == len(set(result.warnings))
+    assert len(result.coverage.completed) == len(set(result.coverage.completed))
+    assert len(result.coverage.failed) == len(set(result.coverage.failed))
+    assert len(result.coverage.skipped) == len(set(result.coverage.skipped))
+
+
+@pytest.mark.asyncio
+async def test_cancelling_find_during_cache_write_propagates_cancel(
+    option_factory,
+):
+    """缓存阶段的外部取消不能被普通缓存降级分支吞掉。"""
+    baseline = option_factory.official(price="700", duration=120)
+    provider = ControlledProvider({_query_key(_baseline_query()): [baseline]})
+    cache = SlowCache()
+    service = _service(provider, StaticGenerator(), cache)
+    find_task = asyncio.create_task(service.find(_request()))
+    await cache.started.wait()
+
+    find_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await find_task
+    assert cache.active == 0
 
 
 @pytest.mark.asyncio
@@ -636,3 +1005,57 @@ async def test_hidden_city_is_risk_processed_and_all_strategies_obey_duration(
     assert by_id["safe-duration-hidden"].risk_level is RiskLevel.HIGH
     assert by_id["safe-duration-hidden"].checked_baggage_compatible is False
     assert len(by_id["safe-duration-hidden"].risk_reasons) >= 5
+
+
+@pytest.mark.asyncio
+async def test_hidden_city_rejects_empty_or_route_mismatched_provider_results(
+    option_factory,
+    tmp_path,
+):
+    """隐藏城市报价必须有航段、匹配票面终点，且真实目的地出现在末段前。"""
+    hidden_query = _hidden_query()
+    valid = option_factory.hidden_city().model_copy(
+        update={
+            "option_id": "valid-hidden",
+            "strategy_type": StrategyType.OFFICIAL,
+        }
+    )
+    empty = valid.model_copy(update={"option_id": "empty", "segments": []})
+    wrong_last_segment = valid.segments[-1].model_copy(
+        update={"destination_city": "南京", "destination_airport": "NKG"}
+    )
+    wrong_last = valid.model_copy(
+        update={
+            "option_id": "wrong-last",
+            "segments": [valid.segments[0], wrong_last_segment],
+        }
+    )
+    true_destination_only_last = option_factory.official(
+        price="450",
+        duration=120,
+    ).model_copy(update={"option_id": "true-destination-only-last"})
+    provider = ControlledProvider(
+        {
+            _query_key(_baseline_query()): [option_factory.official(price="700", duration=120)],
+            _query_key(hidden_query): [
+                empty,
+                wrong_last,
+                true_destination_only_last,
+                valid,
+            ],
+        }
+    )
+    service = _service(
+        provider,
+        StaticGenerator(hidden=[hidden_query]),
+        SearchCache(tmp_path / "cache.db"),
+    )
+
+    result = await service.find(_request(preference=RiskPreference.EXPLORATORY))
+
+    hidden_ids = {
+        option.option_id
+        for option in result.options
+        if option.strategy_type is StrategyType.HIDDEN_CITY
+    }
+    assert hidden_ids == {"valid-hidden"}
