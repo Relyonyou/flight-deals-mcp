@@ -31,7 +31,14 @@
   The Task 3 adapter accepts a valid business JSON payload whose `status` is `0` even when the
   process then exits nonzero, and preserves the exit code and stderr as a warning. A nonzero
   business `status` still fails.
+- End-to-end smoke evidence on 2026-07-24: an in-memory FastMCP client discovered exactly
+  `find_flight_options` and `verify_flight_option`, searched 北京→杭州 for 2026-08-12 through
+  the Python CLI adapter, and immediately verified the baseline. Both calls succeeded; JD5908
+  was CNY 350.00 and remained available at CNY 350.00. The returned HTTPS short link produced
+  a redirect chain containing the same route, date, and flight number, then required Taobao
+  login. The authenticated purchase page and one-adult price applicability were not checked.
 - Constraint: no CLI-embedded secret, private signature, or undocumented request header is copied.
   Python will own all business logic; Node.js is only the official data-adapter runtime.
-- Acceptance status: automated MVP tests and packaging pass, but the 24-route manual matrix is
-  still pending. The project has not completed production acceptance.
+- Acceptance status: automated MVP tests and packaging pass, and one route has partial live
+  smoke evidence. The remaining 23 routes and the authenticated purchase-page checks are still
+  pending. The project has not completed production acceptance.
