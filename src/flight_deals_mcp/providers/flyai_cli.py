@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
 import os
 import shutil
 import sys
+from ctypes import wintypes
 from pathlib import Path
 
 from flight_deals_mcp.domain.models import FlightOption, FlightSearchQuery
@@ -15,26 +17,34 @@ from flight_deals_mcp.providers.normalizer import normalize_flyai
 logger = logging.getLogger(__name__)
 
 
+def _windows_system_directory() -> Path:
+    """通过 Win32 API 获取真实系统目录，不信任可变环境变量。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_system_directory = kernel32.GetSystemDirectoryW
+    get_system_directory.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    get_system_directory.restype = wintypes.UINT
+
+    size = 260
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = get_system_directory(buffer, size)
+        if length == 0:
+            error_code = ctypes.get_last_error()
+            raise ctypes.WinError(error_code)
+        if length < size:
+            return Path(buffer.value)
+        size = length + 1
+
+
 def _trusted_windows_command_processor() -> str:
-    """只返回 SystemRoot 下的 cmd.exe，忽略可被环境覆盖的任意 COMSPEC。"""
-    system_root = os.environ.get("SystemRoot")
-    if not system_root:
-        raise RuntimeError(
-            "cannot launch flyai batch shim: SystemRoot is not set"
-        )
-
-    command_processor = Path(system_root) / "System32" / "cmd.exe"
-    if not command_processor.is_absolute() or not command_processor.is_file():
-        raise RuntimeError(
-            "cannot launch flyai batch shim: trusted SystemRoot cmd.exe not found"
-        )
-
+    """只返回 Win32 API 定位的 cmd.exe，环境变量仅用于诊断。"""
+    command_processor = _windows_system_directory() / "cmd.exe"
     trusted_path = str(command_processor)
     comspec = os.environ.get("COMSPEC")
     if comspec and os.path.normcase(os.path.realpath(comspec)) != os.path.normcase(
         os.path.realpath(trusted_path)
     ):
-        logger.warning("ignoring untrusted COMSPEC outside SystemRoot: %s", comspec)
+        logger.warning("ignoring COMSPEC that differs from system cmd.exe: %s", comspec)
     return trusted_path
 
 
@@ -121,25 +131,44 @@ class FlyAICliProvider:
     ) -> None:
         """按平台终止 CLI；Windows 必须覆盖 cmd 启动的整个进程树。"""
         if sys.platform != "win32":
-            process.kill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
             return
 
-        taskkill = await asyncio.create_subprocess_exec(
-            "taskkill",
-            "/PID",
-            str(process.pid),
-            "/T",
-            "/F",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            taskkill = await asyncio.create_subprocess_exec(
+                str(_windows_system_directory() / "taskkill.exe"),
+                "/PID",
+                str(process.pid),
+                "/T",
+                "/F",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            logger.warning(
+                "failed to start taskkill for PID %s: %s",
+                process.pid,
+                exc,
+            )
+            self._kill_parent_process(process)
+            return
+
+        taskkill_stderr = b""
+        taskkill_timed_out = False
         try:
             _, taskkill_stderr = await asyncio.wait_for(
                 taskkill.communicate(),
                 timeout=self._cleanup_timeout_seconds,
             )
         except TimeoutError:
-            taskkill.kill()
+            taskkill_timed_out = True
+            try:
+                taskkill.kill()
+            except OSError as exc:
+                logger.warning("failed to kill hung taskkill: %s", exc)
             try:
                 await asyncio.wait_for(
                     taskkill.communicate(),
@@ -147,19 +176,36 @@ class FlyAICliProvider:
                 )
             except TimeoutError:
                 logger.warning("taskkill did not exit after forced termination")
+            except OSError as exc:
+                logger.warning("failed while waiting for taskkill cleanup: %s", exc)
             taskkill_stderr = b"taskkill timed out"
+        except OSError as exc:
+            logger.warning(
+                "taskkill communication failed for PID %s: %s",
+                process.pid,
+                exc,
+            )
+            self._kill_parent_process(process)
+            return
 
-        if taskkill.returncode:
+        if taskkill_timed_out or taskkill.returncode != 0:
             detail = taskkill_stderr.decode("utf-8", errors="replace").strip()
             logger.warning(
                 "taskkill failed for PID %s: %s",
                 process.pid,
                 detail,
             )
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
+            self._kill_parent_process(process)
+
+    @staticmethod
+    def _kill_parent_process(process: asyncio.subprocess.Process) -> None:
+        """taskkill 不可靠时尽力终止父进程，并避免覆盖原始超时异常。"""
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            logger.warning("failed to kill flyai CLI parent process: %s", exc)
 
     async def _run(self, *args: str) -> tuple[int, bytes, bytes]:
         """运行一次官方 CLI，并在超时后终止子进程。"""

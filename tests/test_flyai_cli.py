@@ -13,6 +13,7 @@ from flight_deals_mcp.domain.models import (
     RiskLevel,
     StrategyType,
 )
+from flight_deals_mcp.providers import flyai_cli
 from flight_deals_mcp.providers.base import verify_via_search
 from flight_deals_mcp.providers.flyai_cli import FlyAICliProvider
 from flight_deals_mcp.providers.normalizer import normalize_flyai
@@ -294,7 +295,12 @@ async def test_cli_uses_trusted_cmd_for_windows_batch_shims(monkeypatch, suffix)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    monkeypatch.setattr(
+        flyai_cli,
+        "_windows_system_directory",
+        lambda: Path("C:\\Trusted\\System32"),
+    )
+    monkeypatch.setenv("SystemRoot", "C:\\attacker\\Windows")
     monkeypatch.setenv("COMSPEC", "C:\\attacker\\cmd.exe")
 
     await provider._run(
@@ -304,7 +310,7 @@ async def test_cli_uses_trusted_cmd_for_windows_batch_shims(monkeypatch, suffix)
     )
 
     assert calls[0][0] == (
-        "C:\\Windows\\System32\\cmd.exe",
+        "C:\\Trusted\\System32\\cmd.exe",
         "/d",
         "/s",
         "/v:off",
@@ -385,13 +391,16 @@ async def test_cli_runs_batch_named_executable_directly_on_posix(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cli_reports_missing_trusted_windows_command_processor(monkeypatch):
+async def test_cli_reports_windows_system_directory_lookup_failure(monkeypatch):
     provider = FlyAICliProvider(executable="D:\\tools\\flyai.cmd")
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("SystemRoot", raising=False)
-    monkeypatch.delenv("COMSPEC", raising=False)
+    monkeypatch.setattr(
+        flyai_cli,
+        "_windows_system_directory",
+        lambda: (_ for _ in ()).throw(OSError("GetSystemDirectoryW failed")),
+    )
 
-    with pytest.raises(RuntimeError, match="SystemRoot"):
+    with pytest.raises(OSError, match="GetSystemDirectoryW failed"):
         await provider._run("search-flight")
 
 
@@ -481,13 +490,24 @@ async def test_cli_timeout_terminates_windows_process_tree_and_bounds_cleanup(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        flyai_cli,
+        "_windows_system_directory",
+        lambda: Path("C:\\Trusted\\System32"),
+    )
     monkeypatch.setattr(provider, "_timeout_seconds", 0.001)
     monkeypatch.setattr(provider, "_cleanup_timeout_seconds", 0.001)
 
     with pytest.raises(RuntimeError, match="timed out"):
         await provider._run("search-flight")
 
-    assert calls[1] == ("taskkill", "/PID", "4321", "/T", "/F")
+    assert calls[1] == (
+        "C:\\Trusted\\System32\\taskkill.exe",
+        "/PID",
+        "4321",
+        "/T",
+        "/F",
+    )
     assert search_process.communicate_calls == 2
 
 
@@ -520,12 +540,164 @@ async def test_cli_taskkill_failure_logs_stderr_and_falls_back_to_parent_kill(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        flyai_cli,
+        "_windows_system_directory",
+        lambda: Path("C:\\Trusted\\System32"),
+    )
 
     with caplog.at_level("WARNING"):
         await provider._terminate_process_tree(process)
 
     assert process.killed is True
     assert "Access is denied" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cli_taskkill_spawn_failure_falls_back_to_parent_kill(
+    monkeypatch,
+    caplog,
+):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+    calls = 0
+
+    class SearchProcess:
+        pid = 4321
+        returncode = None
+
+        def __init__(self):
+            self.killed = False
+            self.communicate_calls = 0
+
+        async def communicate(self):
+            self.communicate_calls += 1
+            if self.communicate_calls == 1:
+                await asyncio.sleep(1)
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+
+    process = SearchProcess()
+
+    async def fake_subprocess(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return process
+        raise FileNotFoundError("taskkill missing")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        flyai_cli,
+        "_windows_system_directory",
+        lambda: Path("C:\\Trusted\\System32"),
+    )
+    monkeypatch.setattr(provider, "_timeout_seconds", 0.001)
+
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(RuntimeError, match="flyai CLI timed out"),
+    ):
+        await provider._run("search-flight")
+
+    assert process.killed is True
+    assert process.communicate_calls == 2
+    assert "taskkill missing" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cli_hung_taskkill_with_no_returncode_falls_back_to_parent_kill(
+    monkeypatch,
+):
+    provider = FlyAICliProvider(executable="flyai.cmd")
+
+    class SearchProcess:
+        pid = 4321
+
+        def __init__(self):
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+    class HungTaskkillProcess:
+        returncode = None
+
+        def __init__(self):
+            self.communicate_calls = 0
+            self.killed = False
+
+        async def communicate(self):
+            self.communicate_calls += 1
+            if self.communicate_calls == 1:
+                await asyncio.sleep(1)
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+
+    process = SearchProcess()
+    taskkill = HungTaskkillProcess()
+
+    async def fake_subprocess(*args, **kwargs):
+        return taskkill
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        flyai_cli,
+        "_windows_system_directory",
+        lambda: Path("C:\\Trusted\\System32"),
+    )
+    monkeypatch.setattr(provider, "_cleanup_timeout_seconds", 0.001)
+
+    await provider._terminate_process_tree(process)
+
+    assert taskkill.killed is True
+    assert taskkill.communicate_calls == 2
+    assert process.killed is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires real cmd.exe")
+@pytest.mark.asyncio
+async def test_cli_windows_batch_shim_preserves_unicode_and_metacharacters(
+    tmp_path,
+):
+    capture_script = tmp_path / "capture_args.py"
+    capture_path = tmp_path / "captured.json"
+    shim_path = tmp_path / "flyai.cmd"
+    sentinel_path = tmp_path / "injected.txt"
+    capture_script.write_text(
+        (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.argv[1]).write_text("
+            "json.dumps(sys.argv[2:], ensure_ascii=False), encoding='utf-8')\n"
+        ),
+        encoding="utf-8",
+    )
+    shim_path.write_text(
+        (
+            "@ECHO OFF\n"
+            f'"{sys.executable}" "{capture_script}" "{capture_path}" %*\n'
+        ),
+        encoding="utf-8",
+    )
+    value = (
+        f"北京&echo injected>{sentinel_path}"
+        f"|type<{sentinel_path}^!()"
+    )
+    assert "%" not in value
+    assert '"' not in value
+    provider = FlyAICliProvider(executable=str(shim_path))
+
+    returncode, _, stderr = await provider._run(value)
+
+    assert returncode == 0, stderr.decode("utf-8", errors="replace")
+    assert json.loads(capture_path.read_text(encoding="utf-8")) == [value]
+    assert sentinel_path.exists() is False
 
 
 @pytest.mark.asyncio
