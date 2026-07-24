@@ -1,0 +1,36 @@
+[project]
+name = "flight-deals-mcp"
+version = "0.1.0"
+description = "面向 AI 的中国大陆国内低价航班路线发现 MCP"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "aiosqlite>=0.21,<1",
+  "httpx>=0.28,<1",
+  "mcp[cli]>=1.27,<2",
+  "pydantic>=2.11,<3",
+]
+
+[project.scripts]
+flight-deals-mcp = "flight_deals_mcp.server:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4,<9",
+  "pytest-asyncio>=1.1,<2",
+  "ruff>=0.12,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flight_deals_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
