@@ -137,3 +137,24 @@ class FlightSearchResult(BaseModel):
     options: list[FlightOption]
     warnings: list[str] = Field(default_factory=list)
     searched_at: datetime
+
+
+class VerificationResult(BaseModel):
+    """一次实时核验的可售状态、价格和航段差异。"""
+
+    search_id: str
+    option_id: str
+    available: bool
+    old_price_cny: Decimal
+    current_price_cny: Decimal | None
+    price_change_cny: Decimal | None
+    segments_changed: bool
+    purchase_links: list[HttpUrl]
+    verified_at: datetime
+    recommendation: str
+
+    @field_validator("verified_at")
+    @classmethod
+    def require_aware_verified_at(cls, value: datetime) -> datetime:
+        """保证核验时间可安全地用于跨时区展示与排序。"""
+        return _require_timezone_aware(value)
