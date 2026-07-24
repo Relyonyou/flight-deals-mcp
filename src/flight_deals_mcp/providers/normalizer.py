@@ -80,6 +80,8 @@ def _parse_price(value: object) -> Decimal:
         price_in_cents = price.quantize(_CENT)
     except InvalidOperation as error:
         raise _payload_error("ticketPrice cannot be represented in cents") from error
+    if price_in_cents < 0:
+        raise _payload_error("ticketPrice must not be negative")
     if price != price_in_cents:
         raise _payload_error("ticketPrice must not have more than two decimal places")
     return price_in_cents
@@ -182,6 +184,13 @@ def _validate_official_segment_chain(
         raise _payload_error("first segment departure date does not match query")
     if query.direct_only and len(segments) != 1:
         raise _payload_error("direct_only query must have exactly one segment")
+    if query.transfer_city is not None:
+        # 指定中转城市是结果约束；只把非末段落地城市视作实际连接点。
+        if len(segments) < 2:
+            raise _payload_error("transfer_city requires at least two segments")
+        intermediate_cities = {segment.destination_city for segment in segments[:-1]}
+        if query.transfer_city not in intermediate_cities:
+            raise _payload_error("transfer_city does not appear in the segment chain")
 
     requires_airport_change = False
     for index, segment in enumerate(segments):

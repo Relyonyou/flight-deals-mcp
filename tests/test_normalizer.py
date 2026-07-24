@@ -149,6 +149,14 @@ def test_normalize_flyai_rejects_price_with_more_than_two_decimal_places():
         normalize_flyai(payload, QUERY)
 
 
+def test_normalize_flyai_rejects_negative_price():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["ticketPrice"] = "-1.00"
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*ticketPrice"):
+        normalize_flyai(payload, QUERY)
+
+
 def test_normalize_flyai_rejects_extreme_finite_price_with_provider_context():
     payload = load_success_payload()
     payload["data"]["itemList"][0]["ticketPrice"] = f"{'9' * 100}.00"
@@ -193,6 +201,37 @@ def test_normalize_flyai_marks_same_city_airport_change():
     )[0]
 
     assert option.requires_airport_change is True
+
+
+def test_normalize_flyai_accepts_requested_intermediate_transfer_city():
+    payload = load_success_payload()
+    add_connected_second_segment(payload)
+    query = QUERY.model_copy(
+        update={"destination_city": "广州", "transfer_city": "杭州"}
+    )
+
+    options = normalize_flyai(payload, query, observed_at=AWARE_TIME)
+
+    assert len(options) == 1
+    assert options[0].segments[0].destination_city == "杭州"
+
+
+def test_normalize_flyai_rejects_unmatched_requested_transfer_city():
+    payload = load_success_payload()
+    add_connected_second_segment(payload)
+    query = QUERY.model_copy(
+        update={"destination_city": "广州", "transfer_city": "上海"}
+    )
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*transfer_city"):
+        normalize_flyai(payload, query)
+
+
+def test_normalize_flyai_rejects_direct_offer_for_requested_transfer_city():
+    query = QUERY.model_copy(update={"transfer_city": "杭州"})
+
+    with pytest.raises(ValueError, match="FlyAI payload invalid.*transfer_city"):
+        normalize_flyai(load_success_payload(), query)
 
 
 def test_normalize_flyai_rejects_first_segment_origin_mismatch():
