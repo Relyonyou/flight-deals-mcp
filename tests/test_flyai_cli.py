@@ -277,6 +277,138 @@ async def test_cli_rejects_business_failure_and_preserves_process_diagnostics(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [".cmd", ".bat"])
+async def test_cli_uses_trusted_cmd_for_windows_batch_shims(monkeypatch, suffix):
+    provider = FlyAICliProvider(executable=f"D:\\tools\\flyai{suffix}")
+    calls = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def fake_subprocess(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    monkeypatch.setenv("COMSPEC", "C:\\attacker\\cmd.exe")
+
+    await provider._run(
+        "search-flight",
+        "--origin",
+        "北京 & whoami > injected.txt",
+    )
+
+    assert calls[0][0] == (
+        "C:\\Windows\\System32\\cmd.exe",
+        "/d",
+        "/s",
+        "/v:off",
+        "/c",
+        (
+            "%_FLIGHT_DEALS_MCP_FLYAI_ARG_0% "
+            "%_FLIGHT_DEALS_MCP_FLYAI_ARG_1% "
+            "%_FLIGHT_DEALS_MCP_FLYAI_ARG_2% "
+            "%_FLIGHT_DEALS_MCP_FLYAI_ARG_3%"
+        ),
+    )
+    assert calls[0][1]["env"]["_FLIGHT_DEALS_MCP_FLYAI_ARG_0"] == (
+        f'"D:\\tools\\flyai{suffix}"'
+    )
+    assert calls[0][1]["env"]["_FLIGHT_DEALS_MCP_FLYAI_ARG_3"] == (
+        '"北京 & whoami > injected.txt"'
+    )
+    assert "whoami" not in calls[0][0][-1]
+    assert "shell" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_cli_runs_windows_executables_directly(monkeypatch):
+    provider = FlyAICliProvider(executable="D:\\tools\\flyai.exe")
+    calls = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def fake_subprocess(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    await provider._run("search-flight", "--origin", "北京")
+
+    assert calls[0][0] == (
+        "D:\\tools\\flyai.exe",
+        "search-flight",
+        "--origin",
+        "北京",
+    )
+    assert "shell" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_cli_runs_batch_named_executable_directly_on_posix(monkeypatch):
+    provider = FlyAICliProvider(executable="/opt/flyai.cmd")
+    calls = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def fake_subprocess(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    await provider._run("search-flight", "--origin", "北京")
+
+    assert calls[0][0] == (
+        "/opt/flyai.cmd",
+        "search-flight",
+        "--origin",
+        "北京",
+    )
+    assert "shell" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_cli_reports_missing_trusted_windows_command_processor(monkeypatch):
+    provider = FlyAICliProvider(executable="D:\\tools\\flyai.cmd")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.delenv("COMSPEC", raising=False)
+
+    with pytest.raises(RuntimeError, match="SystemRoot"):
+        await provider._run("search-flight")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe_value", ['北京" & whoami', "%COMSPEC%", "北京\r\nwhoami"])
+async def test_cli_rejects_unquotable_windows_batch_arguments(
+    monkeypatch,
+    unsafe_value,
+):
+    provider = FlyAICliProvider(executable="D:\\tools\\flyai.cmd")
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with pytest.raises(ValueError, match="cannot be safely quoted"):
+        await provider._run("search-flight", "--origin", unsafe_value)
+
+
+@pytest.mark.asyncio
 async def test_cli_terminates_process_after_timeout_on_non_windows(monkeypatch):
     provider = FlyAICliProvider(executable="flyai.cmd")
 

@@ -15,6 +15,68 @@ from flight_deals_mcp.providers.normalizer import normalize_flyai
 logger = logging.getLogger(__name__)
 
 
+def _trusted_windows_command_processor() -> str:
+    """只返回 SystemRoot 下的 cmd.exe，忽略可被环境覆盖的任意 COMSPEC。"""
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        raise RuntimeError(
+            "cannot launch flyai batch shim: SystemRoot is not set"
+        )
+
+    command_processor = Path(system_root) / "System32" / "cmd.exe"
+    if not command_processor.is_absolute() or not command_processor.is_file():
+        raise RuntimeError(
+            "cannot launch flyai batch shim: trusted SystemRoot cmd.exe not found"
+        )
+
+    trusted_path = str(command_processor)
+    comspec = os.environ.get("COMSPEC")
+    if comspec and os.path.normcase(os.path.realpath(comspec)) != os.path.normcase(
+        os.path.realpath(trusted_path)
+    ):
+        logger.warning("ignoring untrusted COMSPEC outside SystemRoot: %s", comspec)
+    return trusted_path
+
+
+def _quote_windows_batch_argument(value: str) -> str:
+    """为 cmd.exe 的 batch 调用引用单个参数，并拒绝会触发再次解析的字符。"""
+    if any(character in value for character in ('"', "%", "\r", "\n", "\0")):
+        raise ValueError(
+            "flyai CLI argument cannot be safely quoted for a Windows batch shim"
+        )
+    return f'"{value}"'
+
+
+def _subprocess_command(
+    executable: str,
+    args: tuple[str, ...],
+) -> tuple[tuple[str, ...], dict[str, str] | None]:
+    """Windows batch shim 经显式 cmd.exe 启动，其余平台和可执行文件保持直启。"""
+    if sys.platform != "win32" or Path(executable).suffix.lower() not in {
+        ".bat",
+        ".cmd",
+    }:
+        return (executable, *args), None
+
+    environment = os.environ.copy()
+    placeholders = []
+    for index, value in enumerate((executable, *args)):
+        variable = f"_FLIGHT_DEALS_MCP_FLYAI_ARG_{index}"
+        environment[variable] = _quote_windows_batch_argument(value)
+        placeholders.append(f"%{variable}%")
+    return (
+        (
+            _trusted_windows_command_processor(),
+            "/d",
+            "/s",
+            "/v:off",
+            "/c",
+            " ".join(placeholders),
+        ),
+        environment,
+    )
+
+
 def _extract_business_payload(output: str) -> dict:
     """扫描 stdout 任意位置，并提取唯一一致的业务 JSON 对象。"""
     decoder = json.JSONDecoder()
@@ -101,11 +163,12 @@ class FlyAICliProvider:
 
     async def _run(self, *args: str) -> tuple[int, bytes, bytes]:
         """运行一次官方 CLI，并在超时后终止子进程。"""
+        command, environment = _subprocess_command(str(self.executable), args)
         process = await asyncio.create_subprocess_exec(
-            self.executable,
-            *args,
+            *command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=environment,
         )
         try:
             stdout, stderr = await asyncio.wait_for(
