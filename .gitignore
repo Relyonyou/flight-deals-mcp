@@ -2,6 +2,10 @@
 .pytest_cache/
 .ruff_cache/
 .uv-cache/
+.local/
+.tools/
+dist/
+*.egg-info/
 __pycache__/
 *.pyc
 .superpowers/

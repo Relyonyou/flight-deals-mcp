@@ -1,0 +1,207 @@
+"""MVP 关键产品规则的跨模块验收测试。"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+from pydantic import ValidationError
+
+from flight_deals_mcp.domain.models import (
+    FlightOption,
+    FlightSearchResult,
+    RiskLevel,
+    RiskPreference,
+    SearchCoverage,
+    SearchRequest,
+)
+from flight_deals_mcp.domain.risk import HIDDEN_CITY_RISK_REASONS, apply_risk
+from flight_deals_mcp.route_engine.candidate_generator import CandidateGenerator
+from flight_deals_mcp.server import create_server
+from flight_deals_mcp.services.verification_service import VerificationService
+from flight_deals_mcp.settings import Settings
+from flight_deals_mcp.storage.cache import SearchCache
+
+
+def make_request(**changes: object) -> SearchRequest:
+    """构造不会随日历过期的国内单程搜索请求。"""
+    values: dict[str, object] = {
+        "origin_city": "北京",
+        "destination_city": "杭州",
+        "departure_date": datetime.now(UTC).date() + timedelta(days=30),
+    }
+    values.update(changes)
+    return SearchRequest(**values)
+
+
+@pytest.mark.asyncio
+async def test_mcp_surface_contains_exactly_search_and_prepurchase_verification():
+    server = create_server(object(), object())  # type: ignore[arg-type]
+
+    async with create_connected_server_and_client_session(server) as session:
+        response = await session.list_tools()
+
+    tools = {tool.name: tool for tool in response.tools}
+    assert set(tools) == {"find_flight_options", "verify_flight_option"}
+    assert set(tools["verify_flight_option"].inputSchema["properties"]) == {
+        "search_id",
+        "option_id",
+    }
+    assert "购买前" in tools["verify_flight_option"].description
+
+
+@pytest.mark.asyncio
+async def test_search_tool_exposes_only_fixed_mvp_scope_inputs():
+    server = create_server(object(), object())  # type: ignore[arg-type]
+
+    async with create_connected_server_and_client_session(server) as session:
+        response = await session.list_tools()
+
+    search_tool = next(tool for tool in response.tools if tool.name == "find_flight_options")
+    assert set(search_tool.inputSchema["properties"]) == {
+        "origin_city",
+        "destination_city",
+        "departure_date",
+        "date_flex_days",
+        "checked_baggage",
+        "max_duration_hours",
+        "risk_preference",
+    }
+    assert not {
+        "trip_type",
+        "adult_count",
+        "cabin",
+        "passenger_name",
+        "id_card",
+        "phone",
+        "payment",
+    } & set(search_tool.inputSchema["properties"])
+
+
+def test_search_request_schema_contains_no_identity_booking_or_payment_fields():
+    fields = set(SearchRequest.model_fields)
+
+    assert fields == {
+        "origin_city",
+        "destination_city",
+        "departure_date",
+        "date_flex_days",
+        "checked_baggage",
+        "max_duration_hours",
+        "risk_preference",
+    }
+
+
+def test_checked_baggage_never_generates_hidden_city():
+    request = make_request(
+        checked_baggage=True,
+        risk_preference=RiskPreference.EXPLORATORY,
+    )
+
+    assert CandidateGenerator().hidden_city_queries(request) == []
+
+
+@pytest.mark.parametrize(
+    "risk_preference",
+    [RiskPreference.CONSERVATIVE, RiskPreference.BALANCED],
+)
+def test_non_exploratory_modes_never_generate_hidden_city(risk_preference):
+    request = make_request(risk_preference=risk_preference)
+
+    assert CandidateGenerator().hidden_city_queries(request) == []
+
+
+def test_exploratory_mode_labels_hidden_city_high_risk(option_factory):
+    request = make_request(risk_preference=RiskPreference.EXPLORATORY)
+
+    option = apply_risk(option_factory.hidden_city(), request)
+
+    assert option is not None
+    assert option.risk_level is RiskLevel.HIGH
+    assert option.checked_baggage_compatible is False
+    assert set(HIDDEN_CITY_RISK_REASONS).issubset(option.risk_reasons)
+
+
+def test_option_without_https_purchase_link_is_rejected(option_factory):
+    option = option_factory.official(price="700", duration=120)
+
+    with pytest.raises(ValidationError, match="purchase links must use https"):
+        type(option).model_validate(
+            {
+                **option.model_dump(),
+                "purchase_links": ["http://example.com/unsafe"],
+            }
+        )
+
+
+def test_default_official_cli_experience_mode_does_not_require_api_key(monkeypatch):
+    monkeypatch.delenv("FLIGHT_PROVIDER_MODE", raising=False)
+    monkeypatch.delenv("FLYAI_API_KEY", raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.provider_mode == "official_cli"
+    assert settings.flyai_api_key is None
+
+
+def test_direct_mcp_requires_formal_api_key(monkeypatch):
+    monkeypatch.setenv("FLIGHT_PROVIDER_MODE", "direct_mcp")
+    monkeypatch.delenv("FLYAI_API_KEY", raising=False)
+
+    with pytest.raises(RuntimeError, match="FLYAI_API_KEY is required"):
+        Settings.from_env()
+
+
+class FreshVerificationProvider:
+    """记录核验调用，证明服务没有把缓存报价当成当前报价。"""
+
+    def __init__(self, current: FlightOption) -> None:
+        self.current = current
+        self.calls: list[FlightOption] = []
+
+    async def search(self, query):
+        raise AssertionError("verification must use the provider verification interface")
+
+    async def verify(self, option: FlightOption) -> FlightOption:
+        self.calls.append(option)
+        return self.current
+
+    async def health_check(self) -> bool:
+        return True
+
+
+@pytest.mark.asyncio
+async def test_prepurchase_verification_performs_fresh_provider_call(
+    option_factory,
+    tmp_path,
+):
+    original = option_factory.official(price="700", duration=120)
+    current = original.model_copy(update={"total_price_cny": Decimal(680)})
+    request = make_request(departure_date=date(2026, 8, 12))
+    snapshot = FlightSearchResult(
+        search_id="search-acceptance",
+        coverage=SearchCoverage(completed=["baseline"]),
+        baseline=original,
+        options=[original],
+        searched_at=datetime.now(UTC),
+    )
+    cache = SearchCache(tmp_path / "acceptance.db")
+    await cache.put_raw(
+        snapshot.search_id,
+        request.model_dump_json(),
+        snapshot.model_dump_json(),
+    )
+    provider = FreshVerificationProvider(current)
+
+    result = await VerificationService(provider, cache).verify(
+        snapshot.search_id,
+        original.option_id,
+    )
+
+    assert provider.calls == [original]
+    assert result.available is True
+    assert result.old_price_cny == Decimal(700)
+    assert result.current_price_cny == Decimal(680)
+    assert result.price_change_cny == Decimal(-20)
