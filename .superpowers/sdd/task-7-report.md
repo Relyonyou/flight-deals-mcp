@@ -112,3 +112,30 @@
 - 无 baseline 路径没有调用 `rank_options`，所有返回项的 savings/score 保持 `None`。
 - 语义身份不含采集元数据；不同航班即使 `option_id` 碰撞仍保留，同一航班跨 ID、观测时间、链接、来源和策略标签稳定合并。
 - 未实现任务 8 或任务 9。
+
+---
+
+## 最后审查修复：消费已完成失败任务
+
+### 根因与修复
+
+- 原 `_settle_jobs()` 只收集尚未完成的任务。若一个 Provider job 已快速以 `RuntimeError` 结束、另一个 job 仍 pending，此时调用方取消 `find`，finally 只 await pending job，已失败 job 的异常无人取回，事件循环随后报告 `Task exception was never retrieved`。
+- 新实现先收集全部 `job.task`；空集合直接安全返回；仅 cancel 未完成项，随后对全部任务执行 `asyncio.gather(..., return_exceptions=True)`。这样既消费已完成失败任务的异常，也等待所有 pending job 收束。
+- `_settle_jobs()` 位于 `find` 的 finally 中，gather 的 `return_exceptions=True` 仅消费子 job 结果；finally 结束后，`find` 自身原有的 `CancelledError` 继续向调用方传播。
+
+### RED / GREEN
+
+- RED：测试构造 baseline Provider job 快速抛出 `RuntimeError`、隐藏城市 job 保持 pending，然后外部取消 `find`。Provider 活动任务虽被清理，但自定义 loop exception handler 捕获到未取回的 `RuntimeError`，`1 failed`。
+- GREEN：settle helper 改为 gather 全部 job 后，同一测试确认 `provider.active == 0`，loop handler 未收到 `Task exception was never retrieved` 或未处理 `RuntimeError`；与原取消收束测试合计 `2 passed`。
+
+### 最终验证
+
+- 聚焦测试：`uv run pytest tests/test_search_service.py -q`
+  - 结果：`26 passed in 0.89s`
+- 全量测试：`uv run pytest -q`
+  - 结果：`169 passed in 24.44s`
+- Ruff：`uv run ruff check src tests`
+  - 结果：`All checks passed!`
+- 任务文件格式：`uv run ruff format --check src/flight_deals_mcp/services/search_service.py tests/test_search_service.py`
+  - 结果：`2 files already formatted`
+- Diff check：提交前运行 `git diff --cached --check`。

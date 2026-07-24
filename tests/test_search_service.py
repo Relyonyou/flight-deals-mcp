@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -138,6 +139,7 @@ class ControlledProvider:
         self.seen: list[FlightSearchQuery] = []
         self.active = 0
         self.peak = 0
+        self.failure_raised = asyncio.Event()
 
     async def search(self, query: FlightSearchQuery) -> list[FlightOption]:
         """执行可取消的异步搜索，并记录实际同时运行的调用数。"""
@@ -148,6 +150,7 @@ class ControlledProvider:
         try:
             await asyncio.sleep(self.delays.get(key, self.delay_seconds))
             if key in self.failures:
+                self.failure_raised.set()
                 raise RuntimeError("simulated provider failure")
             return list(self.responses.get(key, []))
         finally:
@@ -311,6 +314,56 @@ async def test_cancelling_find_settles_all_provider_jobs(tmp_path):
 
     assert active_after_cancel == 0
     assert leaked == []
+
+
+@pytest.mark.asyncio
+async def test_cancelling_find_consumes_already_failed_job_exception(
+    tmp_path,
+):
+    """取消 find 时也要 await 已失败 job，避免事件循环报告未取回异常。"""
+    baseline_query = _baseline_query()
+    hidden_query = _hidden_query()
+    provider = ControlledProvider()
+    provider.failures.add(_query_key(baseline_query))
+    provider.delays[_query_key(baseline_query)] = 0.001
+    provider.delays[_query_key(hidden_query)] = 1
+    service = _service(
+        provider,
+        StaticGenerator(hidden=[hidden_query]),
+        SearchCache(tmp_path / "cache.db"),
+    )
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    unhandled_contexts: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled_contexts.append(context))
+    find_task: asyncio.Task[Any] | None = None
+    try:
+        find_task = asyncio.create_task(
+            service.find(_request(preference=RiskPreference.EXPLORATORY))
+        )
+        await provider.failure_raised.wait()
+        await asyncio.sleep(0)
+
+        find_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await find_task
+        assert provider.active == 0
+
+        del find_task
+        find_task = None
+        gc.collect()
+        await asyncio.sleep(0)
+
+        assert not any(
+            context.get("message") == "Task exception was never retrieved"
+            or isinstance(context.get("exception"), RuntimeError)
+            for context in unhandled_contexts
+        )
+    finally:
+        if find_task is not None and not find_task.done():
+            find_task.cancel()
+            await asyncio.gather(find_task, return_exceptions=True)
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio

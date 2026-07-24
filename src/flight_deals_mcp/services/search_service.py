@@ -322,11 +322,13 @@ class SearchService:
     @staticmethod
     async def _settle_jobs(jobs: list[_SearchJob]) -> None:
         """取消并等待所有未完成搜索，确保异常和取消不会遗留后台调用。"""
-        pending = [job.task for job in jobs if not job.task.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        tasks = [job.task for job in jobs]
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _find(
         self,
