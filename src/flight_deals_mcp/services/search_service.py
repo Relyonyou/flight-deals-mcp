@@ -1,0 +1,389 @@
+"""在统一预算内编排航班候选搜索。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+
+from flight_deals_mcp.domain.models import (
+    FlightOption,
+    FlightSearchQuery,
+    FlightSearchResult,
+    SearchCoverage,
+    SearchRequest,
+    StrategyType,
+)
+from flight_deals_mcp.domain.ranking import rank_options
+from flight_deals_mcp.domain.risk import apply_risk
+from flight_deals_mcp.providers.base import FlightProvider
+from flight_deals_mcp.route_engine.candidate_generator import CandidateGenerator
+from flight_deals_mcp.route_engine.connection_validator import (
+    combine_self_transfer,
+)
+from flight_deals_mcp.storage.cache import SearchCache
+
+_JobKind = Literal["baseline", "date", "self_transfer", "hidden_city"]
+MAX_PROVIDER_CONCURRENCY = 4
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchJob:
+    """绑定一个可独立结算覆盖状态的搜索任务。"""
+
+    label: str
+    kind: _JobKind
+    task: asyncio.Task[list[FlightOption]]
+
+
+class SearchService:
+    """在总时限和共享并发上限内编排多类实时航班搜索。"""
+
+    def __init__(
+        self,
+        provider: FlightProvider,
+        generator: CandidateGenerator,
+        cache: SearchCache,
+        *,
+        concurrency: int = 4,
+        timeout_seconds: float = 60,
+    ) -> None:
+        """注入数据源、候选生成器和快照缓存，并设置统一资源预算。"""
+        if concurrency < 1:
+            raise ValueError("concurrency 必须大于零")
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds 必须大于零")
+        self.provider = provider
+        self.generator = generator
+        self.cache = cache
+        # 上层配置只能收紧并发，不能突破所有策略共享的 Provider 四调用硬上限。
+        self.semaphore = asyncio.Semaphore(min(concurrency, MAX_PROVIDER_CONCURRENCY))
+        self.timeout_seconds = timeout_seconds
+
+    async def _search(self, query: FlightSearchQuery) -> list[FlightOption]:
+        async with self.semaphore:
+            return await self.provider.search(query)
+
+    @staticmethod
+    def _is_official_single(option: FlightOption) -> bool:
+        return (
+            option.strategy_type is StrategyType.OFFICIAL
+            and option.ticket_count == 1
+            and len(option.segments) == 1
+        )
+
+    @staticmethod
+    def _clear_derived_fields(
+        option: FlightOption,
+        *,
+        strategy_type: StrategyType,
+    ) -> FlightOption:
+        return option.model_copy(
+            update={
+                "strategy_type": strategy_type,
+                "baseline_savings_cny": None,
+                "score": None,
+            }
+        )
+
+    async def _date_options(
+        self,
+        query: FlightSearchQuery,
+        strategy_type: StrategyType,
+    ) -> list[FlightOption]:
+        values = await self._search(query)
+        return [
+            self._clear_derived_fields(option, strategy_type=strategy_type)
+            for option in values
+            if option.strategy_type is StrategyType.OFFICIAL
+        ]
+
+    async def _hidden_city_options(
+        self,
+        query: FlightSearchQuery,
+        request: SearchRequest,
+    ) -> list[FlightOption]:
+        values = await self._search(query)
+        options: list[FlightOption] = []
+        for option in values:
+            if option.strategy_type is not StrategyType.OFFICIAL:
+                continue
+            # 只有真实目的地出现在最后一段之前，才构成可在该城市结束行程的票务结构。
+            if not any(
+                segment.destination_city == request.destination_city
+                for segment in option.segments[:-1]
+            ):
+                continue
+            options.append(
+                option.model_copy(
+                    update={
+                        "strategy_type": StrategyType.HIDDEN_CITY,
+                        "true_destination": request.destination_city,
+                        "ticketed_destination": query.destination_city,
+                        "baseline_savings_cny": None,
+                        "score": None,
+                    }
+                )
+            )
+        return options
+
+    async def _self_transfer_options(
+        self,
+        request: SearchRequest,
+        hub: str,
+    ) -> list[FlightOption]:
+        first_query = FlightSearchQuery(
+            origin_city=request.origin_city,
+            destination_city=hub,
+            departure_date=request.departure_date,
+            direct_only=True,
+        )
+        second_query = FlightSearchQuery(
+            origin_city=hub,
+            destination_city=request.destination_city,
+            departure_date=request.departure_date,
+            direct_only=True,
+        )
+        results = await asyncio.gather(
+            self._search(first_query),
+            self._search(second_query),
+            return_exceptions=True,
+        )
+        errors = [result for result in results if isinstance(result, Exception)]
+        if errors:
+            raise errors[0]
+        first, second = results
+        assert isinstance(first, list)
+        assert isinstance(second, list)
+        # 自中转风险模型绑定“两张独立直达票”，先排除联程或派生策略报价。
+        first_singles = [option for option in first if self._is_official_single(option)][:3]
+        second_singles = [option for option in second if self._is_official_single(option)][:3]
+        return [
+            combined
+            for first_option in first_singles
+            for second_option in second_singles
+            if (
+                combined := combine_self_transfer(
+                    first_option,
+                    second_option,
+                )
+            )
+            is not None
+        ]
+
+    @staticmethod
+    def _is_baseline_query(
+        query: FlightSearchQuery,
+        request: SearchRequest,
+    ) -> bool:
+        return (
+            query.origin_city == request.origin_city
+            and query.destination_city == request.destination_city
+            and query.departure_date == request.departure_date
+            and query.transfer_city is None
+        )
+
+    @staticmethod
+    def _baseline_candidate(
+        option: FlightOption,
+        request: SearchRequest,
+    ) -> bool:
+        return (
+            option.strategy_type is StrategyType.OFFICIAL
+            and bool(option.segments)
+            and option.segments[0].origin_city == request.origin_city
+            and option.segments[-1].destination_city == request.destination_city
+            and option.segments[0].departure_at.date() == request.departure_date
+        )
+
+    @staticmethod
+    def _deduplicate(options: list[FlightOption]) -> list[FlightOption]:
+        """按完整方案指纹稳定去重，并保留标识碰撞下的不同航班。"""
+        unique: list[FlightOption] = []
+        seen: set[str] = set()
+        for option in options:
+            payload = option.model_dump(mode="json")
+            payload.pop("baseline_savings_cny", None)
+            payload.pop("score", None)
+            fingerprint = json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            unique.append(option)
+        return unique
+
+    async def find(self, request: SearchRequest) -> FlightSearchResult:
+        """搜索并返回已完成结果；失败或超时只缩小覆盖范围，不抹掉成功项。"""
+        search_id = str(uuid.uuid4())
+        coverage = SearchCoverage()
+        warnings: list[str] = []
+        jobs: list[_SearchJob] = []
+
+        date_queries = self.generator.date_queries(request)
+        for query in date_queries:
+            is_baseline = self._is_baseline_query(query, request)
+            label = "baseline" if is_baseline else f"date:{query.departure_date.isoformat()}"
+            strategy = StrategyType.OFFICIAL if is_baseline else StrategyType.DATE_FLEX
+            jobs.append(
+                _SearchJob(
+                    label,
+                    "baseline" if is_baseline else "date",
+                    asyncio.create_task(self._date_options(query, strategy)),
+                )
+            )
+
+        hubs = self.generator.self_transfer_hubs(request)
+        for hub in hubs:
+            jobs.append(
+                _SearchJob(
+                    f"self_transfer:{hub}",
+                    "self_transfer",
+                    asyncio.create_task(self._self_transfer_options(request, hub)),
+                )
+            )
+
+        hidden_queries = self.generator.hidden_city_queries(request)
+        for query in hidden_queries:
+            jobs.append(
+                _SearchJob(
+                    f"hidden_city:{query.destination_city}",
+                    "hidden_city",
+                    asyncio.create_task(self._hidden_city_options(query, request)),
+                )
+            )
+
+        if not any(job.kind == "baseline" for job in jobs):
+            coverage.skipped.append("baseline")
+        if not hubs:
+            coverage.skipped.append("self_transfer")
+        if not hidden_queries:
+            coverage.skipped.append("hidden_city")
+
+        tasks = {job.task for job in jobs}
+        if tasks:
+            _, pending = await asyncio.wait(
+                tasks,
+                timeout=self.timeout_seconds,
+            )
+        else:
+            pending = set()
+
+        # 先按计划顺序收割已完成任务，再取消超时项，确保输出和覆盖标签可复现。
+        all_options: list[FlightOption] = []
+        baseline_options: list[FlightOption] = []
+        failed_hubs = 0
+        pending_hubs = 0
+        for job in jobs:
+            if job.task in pending:
+                coverage.skipped.append(job.label)
+                if job.kind == "self_transfer":
+                    pending_hubs += 1
+                continue
+            if job.task.cancelled():
+                coverage.skipped.append(job.label)
+                continue
+            error = job.task.exception()
+            if error is not None:
+                coverage.failed.append(job.label)
+                if job.kind == "self_transfer":
+                    failed_hubs += 1
+                continue
+            values = job.task.result()
+            coverage.completed.append(job.label)
+            all_options.extend(values)
+            if job.kind == "baseline":
+                baseline_options.extend(values)
+
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            warnings.append(f"搜索达到 {self.timeout_seconds:g} 秒总预算，返回已完成的部分结果")
+
+        if hubs:
+            if pending_hubs:
+                coverage.skipped.append("self_transfer")
+            else:
+                coverage.completed.append("self_transfer")
+            if failed_hubs:
+                coverage.failed.append(f"self_transfer:{failed_hubs}_hub_queries")
+        if coverage.failed:
+            warnings.append("部分搜索失败，覆盖范围已在 coverage.failed 中列明")
+
+        baseline_candidates = [
+            option for option in baseline_options if self._baseline_candidate(option, request)
+        ]
+        baseline = min(
+            baseline_candidates,
+            key=lambda option: (
+                option.total_price_cny,
+                option.total_duration_minutes,
+                option.option_id,
+            ),
+            default=None,
+        )
+
+        if baseline is not None:
+            baseline_airports = (
+                baseline.segments[0].origin_airport,
+                baseline.segments[-1].destination_airport,
+            )
+            classified: list[FlightOption] = []
+            for option in all_options:
+                if (
+                    option.strategy_type is StrategyType.OFFICIAL
+                    and option.segments
+                    and (
+                        option.segments[0].origin_airport,
+                        option.segments[-1].destination_airport,
+                    )
+                    != baseline_airports
+                ):
+                    classified.append(
+                        self._clear_derived_fields(
+                            option,
+                            strategy_type=StrategyType.SAME_CITY_AIRPORT,
+                        )
+                    )
+                else:
+                    classified.append(option)
+            all_options = classified
+
+        risk_filtered = [
+            safe for option in all_options if (safe := apply_risk(option, request)) is not None
+        ]
+        deduplicated = self._deduplicate(risk_filtered)
+        if baseline is None:
+            warnings.append(
+                "当前数据源未返回原始日期与城市的官方基准报价，候选未计算节省额或排名分"
+            )
+            options = deduplicated[:10]
+        else:
+            options = rank_options(
+                deduplicated,
+                baseline,
+                request,
+            )[:10]
+
+        result = FlightSearchResult(
+            search_id=search_id,
+            coverage=coverage,
+            baseline=baseline,
+            options=options,
+            warnings=warnings,
+            searched_at=datetime.now(UTC),
+        )
+        await self.cache.put_raw(
+            search_id,
+            request.model_dump_json(),
+            result.model_dump_json(),
+        )
+        return result

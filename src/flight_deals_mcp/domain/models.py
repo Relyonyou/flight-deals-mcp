@@ -118,3 +118,22 @@ class FlightOption(BaseModel):
         if any(link.scheme != "https" for link in links):
             raise ValueError("purchase links must use https")
         return links
+
+
+class SearchCoverage(BaseModel):
+    """记录搜索中已完成、失败和主动跳过的策略范围。"""
+
+    completed: list[str] = Field(default_factory=list)
+    failed: list[str] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)
+
+
+class FlightSearchResult(BaseModel):
+    """封装一次搜索的基准报价、候选方案与实际覆盖范围。"""
+
+    search_id: str
+    coverage: SearchCoverage
+    baseline: FlightOption | None
+    options: list[FlightOption]
+    warnings: list[str] = Field(default_factory=list)
+    searched_at: datetime
