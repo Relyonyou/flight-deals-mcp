@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from flight_deals_mcp.domain.models import RiskLevel, RiskPreference, SearchRequest
+from flight_deals_mcp.domain.models import RiskLevel, RiskPreference, SearchRequest, StrategyType
 from flight_deals_mcp.domain.risk import apply_risk
 
 
@@ -81,3 +81,27 @@ def test_hidden_city_keeps_existing_and_all_required_warnings(option_factory):
         "托运行李可能运往票面目的地",
         "未乘坐航段能否退还部分税费取决于票规和渠道，不计入节省金额",
     ]
+
+
+def test_date_flex_is_marked_medium_risk(option_factory):
+    option = option_factory.official(price="600", duration=120).model_copy(
+        update={"strategy_type": StrategyType.DATE_FLEX}
+    )
+
+    accepted = apply_risk(option, _request(risk_preference=RiskPreference.BALANCED))
+
+    assert accepted is not None
+    assert accepted.risk_level is RiskLevel.MEDIUM
+    assert "日期" in accepted.risk_reasons[0]
+
+
+def test_same_city_airport_is_marked_medium_risk(option_factory):
+    option = option_factory.official(price="600", duration=120).model_copy(
+        update={"strategy_type": StrategyType.SAME_CITY_AIRPORT}
+    )
+
+    accepted = apply_risk(option, _request(risk_preference=RiskPreference.BALANCED))
+
+    assert accepted is not None
+    assert accepted.risk_level is RiskLevel.MEDIUM
+    assert "地面交通" in accepted.risk_reasons[0]

@@ -45,6 +45,17 @@ def add_connected_second_segment(payload: dict) -> None:
         }
     )
     payload["data"]["itemList"][0]["journeys"][0]["segments"].append(second_segment)
+    first_segment = payload["data"]["itemList"][0]["journeys"][0]["segments"][0]
+    last_segment = payload["data"]["itemList"][0]["journeys"][0]["segments"][-1]
+    dep = datetime.strptime(
+        first_segment["depDateTime"], "%Y-%m-%d %H:%M:%S"
+    ).replace(tzinfo=UTC)
+    arr = datetime.strptime(
+        last_segment["arrDateTime"], "%Y-%m-%d %H:%M:%S"
+    ).replace(tzinfo=UTC)
+    payload["data"]["itemList"][0]["totalDuration"] = str(
+        int((arr - dep).total_seconds() // 60)
+    )
 
 
 def test_normalize_flyai_direct_offer():
@@ -278,6 +289,14 @@ def test_normalize_flyai_rejects_next_segment_departing_before_previous_arrival(
 
     with pytest.raises(ValueError, match="FlyAI payload invalid.*before previous arrival"):
         normalize_flyai(payload, QUERY.model_copy(update={"destination_city": "广州"}))
+
+
+def test_normalize_flyai_rejects_conflicting_total_duration():
+    payload = load_success_payload()
+    payload["data"]["itemList"][0]["totalDuration"] = "999"
+
+    with pytest.raises(ValueError, match="totalDuration conflicts with segment times"):
+        normalize_flyai(payload, QUERY, observed_at=AWARE_TIME)
 
 
 def test_normalize_flyai_rejects_naive_observed_at_even_with_no_results():

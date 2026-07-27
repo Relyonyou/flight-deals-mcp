@@ -34,6 +34,7 @@ def make_settings(
     return Settings(
         flyai_mcp_url=url,
         flyai_api_key=SecretStr("formal-test-key"),
+        provider_mode="direct_mcp",
         search_timeout_seconds=timeout,
     )
 
@@ -122,6 +123,28 @@ def test_settings_reject_unknown_provider_mode(monkeypatch):
         match="FLIGHT_PROVIDER_MODE must be direct_mcp or official_cli",
     ):
         Settings.from_env()
+
+
+def test_mcp_provider_rejects_non_direct_mcp_mode():
+    with pytest.raises(ValueError, match="direct_mcp"):
+        FlyAIMcpProvider(
+            Settings(
+                flyai_mcp_url="https://flyai.open.fliggy.com/mcp",
+                flyai_api_key=SecretStr("formal-test-key"),
+                provider_mode="official_cli",
+            )
+        )
+
+
+def test_mcp_provider_rejects_empty_api_key():
+    with pytest.raises(ValueError, match="FLYAI_API_KEY"):
+        FlyAIMcpProvider(
+            Settings(
+                flyai_mcp_url="https://flyai.open.fliggy.com/mcp",
+                flyai_api_key=SecretStr("   "),
+                provider_mode="direct_mcp",
+            )
+        )
 
 
 @pytest.mark.asyncio
@@ -262,23 +285,8 @@ async def test_mcp_rejects_non_official_endpoint_before_creating_auth_client(
     monkeypatch,
     url,
 ):
-    provider = FlyAIMcpProvider(make_settings(url=url))
-    clients_created = 0
-
-    class ForbiddenAuthorizedClient:
-        def __init__(self, *args, **kwargs):
-            nonlocal clients_created
-            clients_created += 1
-
-    monkeypatch.setattr(
-        "flight_deals_mcp.providers.flyai_mcp.httpx.AsyncClient",
-        ForbiddenAuthorizedClient,
-    )
-
     with pytest.raises(ValueError, match="official FlyAI MCP endpoint"):
-        await provider._call("search_flight", {})
-
-    assert clients_created == 0
+        FlyAIMcpProvider(make_settings(url=url))
 
 
 @pytest.mark.asyncio
@@ -470,7 +478,5 @@ async def test_mcp_health_check_logs_expected_transport_failure(monkeypatch, cap
 
 @pytest.mark.asyncio
 async def test_mcp_health_check_does_not_hide_endpoint_security_error(monkeypatch):
-    provider = FlyAIMcpProvider(make_settings(url="https://evil.example/mcp"))
-
     with pytest.raises(ValueError, match="official FlyAI MCP endpoint"):
-        await provider.health_check()
+        FlyAIMcpProvider(make_settings(url="https://evil.example/mcp"))

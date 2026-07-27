@@ -7,6 +7,7 @@ import pytest
 from flight_deals_mcp.domain.models import (
     FlightOption,
     FlightSearchResult,
+    RiskLevel,
     SearchCoverage,
     SearchRequest,
     VerificationResult,
@@ -459,3 +460,59 @@ async def test_verify_propagates_provider_failures(option_factory, tmp_path, err
         await VerificationService(provider, cache).verify(snapshot.search_id, original.option_id)
 
     assert provider.calls == [original]
+
+
+@pytest.mark.asyncio
+async def test_verify_rejects_semantic_mismatch_between_snapshot_and_option(
+    option_factory, tmp_path
+):
+    original = option_factory.official(price="700", duration=120)
+    cache, snapshot = await make_snapshot(tmp_path, original)
+    mismatched = SearchRequest(
+        origin_city="上海",
+        destination_city="杭州",
+        departure_date="2026-08-12",
+    )
+    await cache.put_raw(
+        snapshot.search_id,
+        mismatched.model_dump_json(),
+        snapshot.model_dump_json(),
+    )
+
+    with pytest.raises(ValueError, match="invalid cached search snapshot"):
+        await VerificationService(VerificationProvider(original), cache).verify(
+            snapshot.search_id, original.option_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_verify_reports_current_risk_and_still_worth_considering(
+    option_factory, tmp_path
+):
+    original = option_factory.official(price="700", duration=120)
+    current = original.model_copy(update={"total_price_cny": Decimal(750)})
+    cache, snapshot = await make_snapshot(tmp_path, original)
+
+    result = await VerificationService(VerificationProvider(current), cache).verify(
+        snapshot.search_id, original.option_id
+    )
+
+    assert result.current_risk_level is RiskLevel.LOW
+    assert result.currency == "CNY"
+    assert result.still_worth_considering is True
+
+
+@pytest.mark.asyncio
+async def test_verify_marks_not_worth_considering_when_price_spikes(
+    option_factory, tmp_path
+):
+    original = option_factory.official(price="700", duration=120)
+    current = original.model_copy(update={"total_price_cny": Decimal(1200)})
+    cache, snapshot = await make_snapshot(tmp_path, original)
+
+    result = await VerificationService(VerificationProvider(current), cache).verify(
+        snapshot.search_id, original.option_id
+    )
+
+    assert result.available is True
+    assert result.still_worth_considering is False

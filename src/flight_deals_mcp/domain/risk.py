@@ -8,6 +8,12 @@ from flight_deals_mcp.domain.models import (
     StrategyType,
 )
 
+DATE_FLEX_RISK_REASONS = [
+    "出发日期与请求不同，需接受日期调整",
+]
+SAME_CITY_AIRPORT_RISK_REASONS = [
+    "起降机场与基准不同，可能需要地面交通",
+]
 HIDDEN_CITY_RISK_REASONS = [
     "航变可能绕过真实目的地",
     "未使用航段可能导致后续票联失效",
@@ -35,6 +41,26 @@ def apply_risk(
     if option.total_duration_minutes > request.max_duration_hours * 60:
         return None
 
+    if option.strategy_type is StrategyType.DATE_FLEX:
+        return option.model_copy(
+            update={
+                "risk_level": RiskLevel.MEDIUM,
+                "risk_reasons": list(
+                    dict.fromkeys([*option.risk_reasons, *DATE_FLEX_RISK_REASONS])
+                ),
+            }
+        )
+    if option.strategy_type is StrategyType.SAME_CITY_AIRPORT:
+        return option.model_copy(
+            update={
+                "risk_level": RiskLevel.MEDIUM,
+                "risk_reasons": list(
+                    dict.fromkeys(
+                        [*option.risk_reasons, *SAME_CITY_AIRPORT_RISK_REASONS]
+                    )
+                ),
+            }
+        )
     if option.strategy_type is StrategyType.HIDDEN_CITY:
         # 隐藏城市只面向明确接受高风险且不托运行李的探索型用户。
         if (

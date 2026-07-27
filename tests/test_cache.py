@@ -196,6 +196,40 @@ async def test_put_and_get_preserve_invalid_json_verbatim(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_get_fresh_by_request_key_returns_only_unexpired_result(tmp_path, monkeypatch):
+    from flight_deals_mcp.storage import cache as cache_module
+
+    now = datetime(2026, 7, 24, 12, 0, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return now
+
+    monkeypatch.setattr(cache_module, "datetime", FrozenDatetime)
+    cache = SearchCache(tmp_path / "cache.db", ttl_seconds=300)
+    request_key = '{"departure_date":"2026-08-12","origin_city":"北京"}'
+    await cache.put_raw(
+        "search-1",
+        "{}",
+        '{"items":[1]}',
+        request_key=request_key,
+        created_at=now - timedelta(seconds=100),
+    )
+    await cache.put_raw(
+        "search-2",
+        "{}",
+        '{"items":[2]}',
+        request_key=request_key,
+        created_at=now - timedelta(seconds=400),
+    )
+
+    assert await cache.get_fresh_by_request_key(request_key) == '{"items":[1]}'
+    assert await cache.get_fresh_by_request_key("missing") is None
+
+
+@pytest.mark.asyncio
 async def test_corrupt_sqlite_file_raises_database_error(tmp_path):
     """损坏的 SQLite 文件错误向上传递，不能被缓存悄悄吞掉。"""
     path = tmp_path / "cache.db"

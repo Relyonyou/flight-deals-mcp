@@ -15,6 +15,10 @@ from flight_deals_mcp.domain.risk import (
     AIRPORT_CHANGE_RISK_REASON,
     SELF_TRANSFER_RISK_REASONS,
 )
+from flight_deals_mcp.route_engine.connection_validator import (
+    MIN_AIRPORT_CHANGE,
+    MIN_SELF_TRANSFER,
+)
 
 
 class FlightProvider(Protocol):
@@ -38,6 +42,44 @@ SearchCallable = Callable[
     Awaitable[list[FlightOption]],
 ]
 
+
+def hidden_city_two_segment_invariant(
+    option: FlightOption,
+    *,
+    origin_city: str,
+    true_destination: str,
+    ticketed_destination: str,
+) -> bool:
+    """确认隐藏城市方案严格为 出发地 → 真实目的地 → 票面终点 两段相连。"""
+    segments = option.segments
+    if len(segments) != 2:
+        return False
+    return (
+        segments[0].origin_city == origin_city
+        and segments[0].destination_city == true_destination
+        and segments[1].origin_city == true_destination
+        and segments[1].destination_city == ticketed_destination
+    )
+
+
+def hidden_city_passenger_duration_minutes(option: FlightOption) -> int:
+    """按旅客实际到达真实目的地的第一段计算耗时。"""
+    first_segment = option.segments[0]
+    return int(
+        (first_segment.arrival_at - first_segment.departure_at).total_seconds() // 60
+    )
+
+
+def _self_transfer_connection_valid(segments: list[FlightSegment]) -> bool:
+    """复用自拼最短衔接规则，拒绝重叠或衔接时间不足。"""
+    for previous, current in pairwise(segments):
+        if current.departure_at < previous.arrival_at:
+            return False
+        airport_change = previous.destination_airport != current.origin_airport
+        minimum = MIN_AIRPORT_CHANGE if airport_change else MIN_SELF_TRANSFER
+        if current.departure_at - previous.arrival_at < minimum:
+            return False
+    return True
 
 def _same_segment_identity(
     original: FlightSegment,
@@ -104,9 +146,8 @@ async def verify_via_search(
         current_segments = [
             segment for part in current_parts for segment in part.segments
         ]
-        for previous, current in pairwise(current_segments):
-            if current.departure_at < previous.arrival_at:
-                return None
+        if not _self_transfer_connection_valid(current_segments):
+            return None
         total_duration_minutes = int(
             (
                 current_segments[-1].arrival_at
@@ -162,6 +203,14 @@ async def verify_via_search(
     ]
     if len(matches) != 1:
         return None
+    matched = matches[0]
+    if option.strategy_type is StrategyType.HIDDEN_CITY and not hidden_city_two_segment_invariant(
+        matched,
+        origin_city=option.segments[0].origin_city,
+        true_destination=option.true_destination,
+        ticketed_destination=option.ticketed_destination,
+    ):
+        return None
     update = {
         "option_id": option.option_id,
         "strategy_type": option.strategy_type,
@@ -175,5 +224,6 @@ async def verify_via_search(
             risk_level=option.risk_level,
             risk_reasons=[*option.risk_reasons],
             checked_baggage_compatible=option.checked_baggage_compatible,
+            total_duration_minutes=hidden_city_passenger_duration_minutes(matched),
         )
-    return matches[0].model_copy(update=update)
+    return matched.model_copy(update=update)

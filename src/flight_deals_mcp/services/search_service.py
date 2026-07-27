@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from flight_deals_mcp.domain.models import (
@@ -20,7 +20,11 @@ from flight_deals_mcp.domain.models import (
 )
 from flight_deals_mcp.domain.ranking import rank_options
 from flight_deals_mcp.domain.risk import apply_risk
-from flight_deals_mcp.providers.base import FlightProvider
+from flight_deals_mcp.providers.base import (
+    FlightProvider,
+    hidden_city_passenger_duration_minutes,
+    hidden_city_two_segment_invariant,
+)
 from flight_deals_mcp.route_engine.candidate_generator import CandidateGenerator
 from flight_deals_mcp.route_engine.connection_validator import (
     combine_self_transfer,
@@ -124,15 +128,11 @@ class SearchService:
         for option in values:
             if option.strategy_type is not StrategyType.OFFICIAL:
                 continue
-            if (
-                not option.segments
-                or option.segments[-1].destination_city != query.destination_city
-            ):
-                continue
-            # 只有真实目的地出现在最后一段之前，才构成可在该城市结束行程的票务结构。
-            if not any(
-                segment.destination_city == request.destination_city
-                for segment in option.segments[:-1]
+            if not hidden_city_two_segment_invariant(
+                option,
+                origin_city=request.origin_city,
+                true_destination=request.destination_city,
+                ticketed_destination=query.destination_city,
             ):
                 continue
             options.append(
@@ -141,6 +141,9 @@ class SearchService:
                         "strategy_type": StrategyType.HIDDEN_CITY,
                         "true_destination": request.destination_city,
                         "ticketed_destination": query.destination_city,
+                        "total_duration_minutes": hidden_city_passenger_duration_minutes(
+                            option
+                        ),
                         "baseline_savings_cny": None,
                         "score": None,
                     }
@@ -159,38 +162,45 @@ class SearchService:
             departure_date=request.departure_date,
             direct_only=True,
         )
-        second_query = FlightSearchQuery(
-            origin_city=hub,
-            destination_city=request.destination_city,
-            departure_date=request.departure_date,
-            direct_only=True,
-        )
+        second_queries = [
+            FlightSearchQuery(
+                origin_city=hub,
+                destination_city=request.destination_city,
+                departure_date=request.departure_date + timedelta(days=offset),
+                direct_only=True,
+            )
+            for offset in (0, 1)
+        ]
         results = await asyncio.gather(
             self._search(first_query),
-            self._search(second_query),
+            *(self._search(second_query) for second_query in second_queries),
             return_exceptions=True,
         )
         errors = [result for result in results if isinstance(result, Exception)]
         if errors:
             raise errors[0]
-        first, second = results
+        first = results[0]
+        second_legs = results[1:]
         assert isinstance(first, list)
-        assert isinstance(second, list)
+        second_singles: list[FlightOption] = []
+        for leg in second_legs:
+            assert isinstance(leg, list)
+            second_singles.extend(
+                option for option in leg if self._is_official_single(option)
+            )
         # 自中转风险模型绑定“两张独立直达票”，先排除联程或派生策略报价。
         first_singles = [option for option in first if self._is_official_single(option)][:3]
-        second_singles = [option for option in second if self._is_official_single(option)][:3]
-        return [
-            combined
-            for first_option in first_singles
-            for second_option in second_singles
-            if (
-                combined := combine_self_transfer(
-                    first_option,
-                    second_option,
-                )
-            )
-            is not None
-        ]
+        second_singles = second_singles[:3]
+        seen_option_ids: set[str] = set()
+        combined_options: list[FlightOption] = []
+        for first_option in first_singles:
+            for second_option in second_singles:
+                combined = combine_self_transfer(first_option, second_option)
+                if combined is None or combined.option_id in seen_option_ids:
+                    continue
+                seen_option_ids.add(combined.option_id)
+                combined_options.append(combined)
+        return combined_options
 
     @staticmethod
     def _is_baseline_query(
@@ -290,6 +300,38 @@ class SearchService:
         )
 
     @staticmethod
+    def _select_diverse_top_n(
+        options: list[FlightOption],
+        *,
+        limit: int = 10,
+        max_per_group: int = 2,
+    ) -> list[FlightOption]:
+        """先为每个策略/风险组保留有界代表，再按排名填满剩余名额。"""
+        selected: list[FlightOption] = []
+        selected_ids: set[str] = set()
+        group_counts: dict[tuple[StrategyType, RiskLevel], int] = {}
+
+        for option in options:
+            if len(selected) >= limit:
+                break
+            group = (option.strategy_type, option.risk_level)
+            if group_counts.get(group, 0) >= max_per_group:
+                continue
+            selected.append(option)
+            selected_ids.add(option.option_id)
+            group_counts[group] = group_counts.get(group, 0) + 1
+
+        for option in options:
+            if len(selected) >= limit:
+                break
+            if option.option_id in selected_ids:
+                continue
+            selected.append(option)
+            selected_ids.add(option.option_id)
+
+        return selected
+
+    @staticmethod
     def _normalize_status(
         coverage: SearchCoverage,
         warnings: list[str],
@@ -337,6 +379,11 @@ class SearchService:
         deadline: float,
     ) -> FlightSearchResult:
         loop = asyncio.get_running_loop()
+        request_key = SearchCache.normalize_request_key(request)
+        cached_result_json = await self.cache.get_fresh_by_request_key(request_key)
+        if cached_result_json is not None:
+            return FlightSearchResult.model_validate_json(cached_result_json)
+
         search_id = str(uuid.uuid4())
         coverage = SearchCoverage()
         warnings: list[str] = []
@@ -514,16 +561,20 @@ class SearchService:
             warnings.append(
                 "当前数据源未返回原始日期与城市的官方基准报价，候选未计算节省额或排名分"
             )
-            options = sorted(
-                deduplicated,
-                key=self._unscored_sort_key,
-            )[:10]
+            options = self._select_diverse_top_n(
+                sorted(
+                    deduplicated,
+                    key=self._unscored_sort_key,
+                ),
+            )
         else:
-            options = rank_options(
-                deduplicated,
-                baseline,
-                request,
-            )[:10]
+            options = self._select_diverse_top_n(
+                rank_options(
+                    deduplicated,
+                    baseline,
+                    request,
+                ),
+            )
 
         coverage, warnings = self._normalize_status(coverage, warnings)
         result = FlightSearchResult(
@@ -543,6 +594,7 @@ class SearchService:
                     search_id,
                     request.model_dump_json(),
                     result.model_dump_json(),
+                    request_key=request_key,
                 )
         except TimeoutError:
             if "cache" not in coverage.failed:

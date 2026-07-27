@@ -180,6 +180,10 @@ class VerificationResult(BaseModel):
     purchase_links: list[HttpUrl]
     verified_at: datetime
     recommendation: str
+    current_risk_level: RiskLevel | None = None
+    current_risk_reasons: list[str] = Field(default_factory=list)
+    currency: str = "CNY"
+    still_worth_considering: bool | None = None
 
     @field_validator("old_price_cny", mode="before")
     @classmethod

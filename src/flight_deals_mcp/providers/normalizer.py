@@ -209,6 +209,32 @@ def _validate_official_segment_chain(
     return requires_airport_change
 
 
+def _compute_duration_from_segments(segments: list[FlightSegment]) -> int:
+    """由有序航段起降时间计算总耗时。"""
+    if not segments:
+        raise _payload_error("segments must not be empty for duration")
+    duration = int(
+        (segments[-1].arrival_at - segments[0].departure_at).total_seconds() // 60
+    )
+    if duration <= 0:
+        raise _payload_error("computed duration must be positive")
+    return duration
+
+
+def _resolve_duration(
+    segments: list[FlightSegment],
+    upstream_duration: object | None,
+) -> int:
+    """优先使用航段计算耗时，并与上游 totalDuration 做一致性校验。"""
+    computed = _compute_duration_from_segments(segments)
+    if upstream_duration is None:
+        return computed
+    reported = _parse_duration(upstream_duration)
+    if abs(reported - computed) > 30:
+        raise _payload_error("totalDuration conflicts with segment times")
+    return computed
+
+
 def _option_id(segments: list[FlightSegment], price: Decimal) -> str:
     """基于航段身份和以分规范化后的价格生成稳定报价标识。"""
     identity = "|".join(
@@ -238,9 +264,9 @@ def normalize_flyai(
         try:
             segments = _segments_from_item(item)
             price = _parse_price(item.get("ticketPrice"))
-            duration = _parse_duration(item.get("totalDuration"))
             purchase_url = _parse_purchase_url(item.get("jumpUrl"))
             requires_airport_change = _validate_official_segment_chain(segments, query)
+            duration = _resolve_duration(segments, item.get("totalDuration"))
             options.append(
                 FlightOption(
                     option_id=_option_id(segments, price),

@@ -25,6 +25,26 @@ class FlyAIProviderError(RuntimeError):
     """表示可安全折叠为 provider 不可用的协议或上游错误。"""
 
 
+_TRANSIENT_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    OSError,
+    httpx.TransportError,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+)
+
+
+async def _retry_once(awaitable_factory):
+    """对瞬时错误最多重试一次，业务/配置错误不重试。"""
+    try:
+        return await awaitable_factory()
+    except FlyAIProviderError:
+        raise
+    except _TRANSIENT_ERRORS:
+        return await awaitable_factory()
+
+
 def _current_china_date() -> date:
     """返回固定 UTC+08:00 下的当前中国本地日期。"""
     return datetime.now(CHINA_TIMEZONE).date()
@@ -72,6 +92,16 @@ class FlyAIMcpProvider:
     """使用标准 MCP 与正式 Bearer Key 直连，不模拟 CLI 私有签名。"""
 
     def __init__(self, settings: Settings) -> None:
+        if settings.provider_mode != "direct_mcp":
+            raise ValueError(
+                "FlyAIMcpProvider requires provider_mode='direct_mcp'"
+            )
+        if (
+            settings.flyai_api_key is None
+            or not settings.flyai_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("FlyAIMcpProvider requires a non-empty FLYAI_API_KEY")
+        _official_endpoint(settings.flyai_mcp_url)
         self.settings = settings
 
     async def _call(self, name: str, arguments: dict[str, Any]) -> dict:
@@ -104,22 +134,26 @@ class FlyAIMcpProvider:
 
     async def search(self, query: FlightSearchQuery) -> list[FlightOption]:
         """调用官方 search_flight 工具并标准化实时报价。"""
-        arguments: dict[str, Any] = {
-            "origin": query.origin_city,
-            "destination": query.destination_city,
-            "depDate": query.departure_date.isoformat(),
-            "seatClassName": "经济舱",
-            "sortType": 3,
-            "limit": 10,
-        }
-        if query.direct_only:
-            arguments["journeyType"] = 1
-        if query.transfer_city:
-            arguments.update(journeyType=2, transferCity=query.transfer_city)
-        return normalize_flyai(
-            await self._call("search_flight", arguments),
-            query,
-        )
+
+        async def _execute() -> list[FlightOption]:
+            arguments: dict[str, Any] = {
+                "origin": query.origin_city,
+                "destination": query.destination_city,
+                "depDate": query.departure_date.isoformat(),
+                "seatClassName": "经济舱",
+                "sortType": 3,
+                "limit": 10,
+            }
+            if query.direct_only:
+                arguments["journeyType"] = 1
+            if query.transfer_city:
+                arguments.update(journeyType=2, transferCity=query.transfer_city)
+            return normalize_flyai(
+                await self._call("search_flight", arguments),
+                query,
+            )
+
+        return await _retry_once(_execute)
 
     async def verify(self, option: FlightOption) -> FlightOption | None:
         """通过重新搜索核验报价。"""

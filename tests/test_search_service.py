@@ -6,7 +6,7 @@ import asyncio
 import gc
 import json
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -24,6 +24,7 @@ from flight_deals_mcp.domain.models import (
 from flight_deals_mcp.storage.cache import SearchCache
 
 QUERY_DATE = date(2026, 8, 12)
+CHINA_TIME = timezone(timedelta(hours=8))
 
 
 def _query_key(query: FlightSearchQuery) -> tuple[Any, ...]:
@@ -168,11 +169,18 @@ class ControlledProvider:
 class FailingCache:
     """模拟普通缓存写入故障。"""
 
+    async def get_fresh_by_request_key(self, request_key: str) -> str | None:
+        """测试桩：无缓存命中。"""
+        return None
+
     async def put_raw(
         self,
         search_id: str,
         request_json: str,
         result_json: str,
+        *,
+        request_key: str | None = None,
+        created_at: datetime | None = None,
     ) -> None:
         """始终报告缓存不可用。"""
         raise RuntimeError("simulated cache failure")
@@ -186,11 +194,18 @@ class SlowCache:
         self.active = 0
         self.started = asyncio.Event()
 
+    async def get_fresh_by_request_key(self, request_key: str) -> str | None:
+        """测试桩：无缓存命中。"""
+        return None
+
     async def put_raw(
         self,
         search_id: str,
         request_json: str,
         result_json: str,
+        *,
+        request_key: str | None = None,
+        created_at: datetime | None = None,
     ) -> None:
         """等待指定时长，并在取消时可靠清理活动计数。"""
         self.active += 1
@@ -436,7 +451,7 @@ async def test_timeout_returns_finished_results_and_marks_unfinished_coverage(
         provider,
         StaticGenerator(hidden=[hidden_query]),
         SearchCache(tmp_path / "cache.db"),
-        timeout_seconds=0.03,
+        timeout_seconds=0.08,
     )
 
     result = await service.find(_request(preference=RiskPreference.EXPLORATORY))
@@ -474,7 +489,7 @@ async def test_all_provider_searches_share_a_four_call_concurrency_limit(
 
     await service.find(_request(preference=RiskPreference.EXPLORATORY))
 
-    assert len(provider.seen) == 10
+    assert len(provider.seen) == 12
     assert provider.peak == 4
 
 
@@ -556,7 +571,7 @@ async def test_self_transfer_queries_both_sides_direct_only_and_combines_officia
         for query in provider.seen
         if query.origin_city == "上海" or query.destination_city == "上海"
     ]
-    assert len(hub_queries) == 2
+    assert len(hub_queries) == 3
     assert all(query.direct_only for query in hub_queries)
     assert "self_transfer" in result.coverage.completed
 
@@ -1112,3 +1127,165 @@ async def test_hidden_city_rejects_empty_or_route_mismatched_provider_results(
         if option.strategy_type is StrategyType.HIDDEN_CITY
     }
     assert hidden_ids == {"valid-hidden"}
+
+
+@pytest.mark.asyncio
+async def test_hidden_city_rejects_three_segment_itineraries(option_factory, tmp_path):
+    """真实目的地出现在中间段但超过两段的行程不得视为隐藏城市。"""
+    hidden_query = _hidden_query()
+    first = option_factory("北京", "杭州", "08:00", "10:00", "420")
+    middle = option_factory("杭州", "南京", "11:00", "12:00", "0")
+    last = option_factory("南京", "武汉", "13:00", "15:00", "0")
+    three_segment = first.model_copy(
+        update={
+            "option_id": "three-segment",
+            "strategy_type": StrategyType.OFFICIAL,
+            "segments": [*first.segments, *middle.segments, *last.segments],
+            "ticketed_destination": "武汉",
+        }
+    )
+    provider = ControlledProvider(
+        {
+            _query_key(_baseline_query()): [option_factory.official(price="700", duration=120)],
+            _query_key(hidden_query): [three_segment],
+        }
+    )
+    service = _service(
+        provider,
+        StaticGenerator(hidden=[hidden_query]),
+        SearchCache(tmp_path / "cache.db"),
+    )
+
+    result = await service.find(_request(preference=RiskPreference.EXPLORATORY))
+
+    assert not any(
+        option.strategy_type is StrategyType.HIDDEN_CITY for option in result.options
+    )
+
+
+@pytest.mark.asyncio
+async def test_self_transfer_searches_next_day_second_leg(option_factory, tmp_path):
+    """自拼第二张票应同时查询原日期与次日。"""
+    baseline_query = _baseline_query()
+    first_query = FlightSearchQuery(
+        origin_city="北京",
+        destination_city="上海",
+        departure_date=QUERY_DATE,
+        direct_only=True,
+    )
+    second_today = FlightSearchQuery(
+        origin_city="上海",
+        destination_city="杭州",
+        departure_date=QUERY_DATE,
+        direct_only=True,
+    )
+    second_next_day = FlightSearchQuery(
+        origin_city="上海",
+        destination_city="杭州",
+        departure_date=QUERY_DATE + timedelta(days=1),
+        direct_only=True,
+    )
+    baseline = option_factory.official(price="700", duration=120)
+    first = option_factory("北京", "上海", "20:00", "22:00", "220")
+    next_day = option_factory("上海", "杭州", "06:00", "08:00", "210").model_copy(
+        update={
+            "segments": [
+                option_factory("上海", "杭州", "06:00", "08:00", "210")
+                .segments[0]
+                .model_copy(
+                    update={
+                        "departure_at": datetime(2026, 8, 13, 6, tzinfo=CHINA_TIME),
+                        "arrival_at": datetime(2026, 8, 13, 8, tzinfo=CHINA_TIME),
+                    }
+                )
+            ],
+        }
+    )
+    provider = ControlledProvider(
+        {
+            _query_key(baseline_query): [baseline],
+            _query_key(first_query): [first],
+            _query_key(second_today): [],
+            _query_key(second_next_day): [next_day],
+        }
+    )
+    service = _service(
+        provider,
+        StaticGenerator(hubs=["上海"]),
+        SearchCache(tmp_path / "cache.db"),
+    )
+
+    result = await service.find(_request())
+
+    assert _query_key(second_today) in {_query_key(q) for q in provider.seen}
+    assert _query_key(second_next_day) in {_query_key(q) for q in provider.seen}
+    assert any(option.strategy_type is StrategyType.SELF_TRANSFER for option in result.options)
+
+
+@pytest.mark.asyncio
+async def test_find_returns_fresh_cache_hit_without_new_provider_calls(
+    option_factory,
+    tmp_path,
+):
+    """相同规范化请求在缓存有效期内应直接返回快照。"""
+    query = _baseline_query()
+    baseline = option_factory.official(price="700", duration=120)
+    provider = ControlledProvider({_query_key(query): [baseline]})
+    cache = SearchCache(tmp_path / "cache.db")
+    service = _service(provider, StaticGenerator(), cache)
+    request = _request()
+
+    first = await service.find(request)
+    second = await service.find(request)
+
+    assert first.search_id == second.search_id
+    assert len(provider.seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_top_ten_keeps_strategy_diversity(option_factory, tmp_path):
+    """Top 10 应保留不同策略/风险组的代表，而非全部被官方低价占满。"""
+    baseline = option_factory.official(price="700", duration=120).model_copy(
+        update={"option_id": "baseline"}
+    )
+    officials = [
+        baseline.model_copy(
+            update={
+                "option_id": f"official-{index:02d}",
+                "total_price_cny": Decimal(690 - index),
+            }
+        )
+        for index in range(8)
+    ]
+    first_leg = option_factory("北京", "上海", "08:00", "10:00", "220")
+    second_leg = option_factory("上海", "杭州", "13:00", "15:00", "210")
+    first_query = FlightSearchQuery(
+        origin_city="北京",
+        destination_city="上海",
+        departure_date=QUERY_DATE,
+        direct_only=True,
+    )
+    second_query = FlightSearchQuery(
+        origin_city="上海",
+        destination_city="杭州",
+        departure_date=QUERY_DATE,
+        direct_only=True,
+    )
+    provider = ControlledProvider(
+        {
+            _query_key(_baseline_query()): [*officials, baseline],
+            _query_key(first_query): [first_leg],
+            _query_key(second_query): [second_leg],
+        }
+    )
+    service = _service(
+        provider,
+        StaticGenerator(hubs=["上海"]),
+        SearchCache(tmp_path / "cache.db"),
+    )
+
+    result = await service.find(_request())
+
+    strategies = {option.strategy_type for option in result.options}
+    assert StrategyType.SELF_TRANSFER in strategies
+    assert len(result.options) == 10

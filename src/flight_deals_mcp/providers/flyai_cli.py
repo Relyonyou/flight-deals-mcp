@@ -5,6 +5,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 from ctypes import wintypes
@@ -111,6 +112,61 @@ def _extract_business_payload(output: str) -> dict:
     if any(candidate != payload for candidate in candidates[1:]):
         raise RuntimeError("flyai CLI returned conflicting JSON payloads")
     return payload
+
+
+def _redact_cli_diagnostic(text: str) -> str:
+    """脱敏 CLI 诊断文本中的 token、Bearer 与常见密钥片段。"""
+    redacted = text
+    patterns = (
+        (r"(?i)(bearer\s+)\S+", r"\1[REDACTED]"),
+        (r"(?i)(api[_-]?key\s*[=:]\s*)\S+", r"\1[REDACTED]"),
+        (r"(?i)(FLYAI_API_KEY\s*[=:]\s*)\S+", r"\1[REDACTED]"),
+        (r"(?i)(authorization\s*[=:]\s*)\S+", r"\1[REDACTED]"),
+        (r"(?i)(token\s*[=:]\s*)\S+", r"\1[REDACTED]"),
+    )
+    for pattern, replacement in patterns:
+        redacted = re.sub(pattern, replacement, redacted)
+    return redacted
+
+
+def _decode_cli_stderr(stderr: bytes) -> str:
+    """解码并脱敏 CLI stderr，避免把凭据写入日志或用户错误。"""
+    return _redact_cli_diagnostic(stderr.decode("utf-8", errors="replace").strip())
+
+
+_TRANSIENT_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """判断是否为可最多重试一次的瞬时网络错误。"""
+    if isinstance(exc, _TRANSIENT_ERRORS):
+        return True
+    try:
+        import httpx
+    except ImportError:
+        return False
+    return isinstance(
+        exc,
+        (
+            httpx.TransportError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+        ),
+    )
+
+
+async def _retry_once(awaitable_factory):
+    """对瞬时错误最多重试一次，业务/配置错误不重试。"""
+    try:
+        return await awaitable_factory()
+    except BaseException as exc:
+        if not _is_transient_error(exc):
+            raise
+        return await awaitable_factory()
 
 
 class FlyAICliProvider:
@@ -221,6 +277,16 @@ class FlyAICliProvider:
                 process.communicate(),
                 timeout=self._timeout_seconds,
             )
+        except asyncio.CancelledError:
+            await self._terminate_process_tree(process)
+            try:
+                await asyncio.wait_for(
+                    process.communicate(),
+                    timeout=self._cleanup_timeout_seconds,
+                )
+            except TimeoutError:
+                logger.warning("flyai CLI process did not exit after cancellation cleanup")
+            raise
         except TimeoutError as exc:
             await self._terminate_process_tree(process)
             try:
@@ -237,53 +303,55 @@ class FlyAICliProvider:
 
     async def search(self, query: FlightSearchQuery) -> list[FlightOption]:
         """运行官方 search-flight，并只接受结构完整的成功 JSON。"""
-        args = [
-            "search-flight",
-            "--origin",
-            query.origin_city,
-            "--destination",
-            query.destination_city,
-            "--dep-date",
-            query.departure_date.isoformat(),
-            "--seat-class-name",
-            "经济舱",
-            "--sort-type",
-            "3",
-        ]
-        if query.direct_only:
-            args.extend(["--journey-type", "1"])
-        if query.transfer_city:
-            args.extend(
-                ["--journey-type", "2", "--transfer-city", query.transfer_city]
-            )
 
-        returncode, stdout, stderr = await self._run(*args)
-        try:
-            output = stdout.decode("utf-8").strip()
-        except UnicodeDecodeError as exc:
-            detail = stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"flyai CLI failed: {detail}") from exc
-        try:
-            payload = _extract_business_payload(output)
-        except ValueError as exc:
-            detail = stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"flyai CLI failed: {detail}") from exc
+        async def _execute() -> list[FlightOption]:
+            args = [
+                "search-flight",
+                "--origin",
+                query.origin_city,
+                "--destination",
+                query.destination_city,
+                "--dep-date",
+                query.departure_date.isoformat(),
+                "--seat-class-name",
+                "经济舱",
+                "--sort-type",
+                "3",
+            ]
+            if query.direct_only:
+                args.extend(["--journey-type", "1"])
+            if query.transfer_city:
+                args.extend(
+                    ["--journey-type", "2", "--transfer-city", query.transfer_city]
+                )
 
-        detail = stderr.decode("utf-8", errors="replace").strip()
-        if payload.get("status") != 0:
-            raise RuntimeError(
-                f"flyai CLI returned {returncode}: {payload.get('message')} {detail}"
-            )
+            returncode, stdout, stderr = await self._run(*args)
+            detail = _decode_cli_stderr(stderr)
+            try:
+                output = stdout.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise RuntimeError(f"flyai CLI failed: {detail}") from exc
+            try:
+                payload = _extract_business_payload(output)
+            except ValueError as exc:
+                raise RuntimeError(f"flyai CLI failed: {detail}") from exc
 
-        # Windows 中 CLI 可能已输出业务成功 JSON，却在 Node 关闭时断言并返回非零；
-        # 此时保留进程诊断日志，但业务结果仍按成功载荷交给统一 normalizer。
-        if returncode:
-            logger.warning(
-                "flyai CLI returned %s after successful JSON: %s",
-                returncode,
-                detail,
-            )
-        return normalize_flyai(payload, query)
+            if payload.get("status") != 0:
+                raise RuntimeError(
+                    f"flyai CLI returned {returncode}: {payload.get('message')} {detail}"
+                )
+
+            # Windows 中 CLI 可能已输出业务成功 JSON，却在 Node 关闭时断言并返回非零；
+            # 此时保留进程诊断日志，但业务结果仍按成功载荷交给统一 normalizer。
+            if returncode:
+                logger.warning(
+                    "flyai CLI returned %s after successful JSON: %s",
+                    returncode,
+                    detail,
+                )
+            return normalize_flyai(payload, query)
+
+        return await _retry_once(_execute)
 
     async def verify(self, option: FlightOption) -> FlightOption | None:
         """通过重新搜索核验报价。"""
