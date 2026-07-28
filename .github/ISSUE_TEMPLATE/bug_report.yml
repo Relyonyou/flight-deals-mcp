@@ -85,7 +85,7 @@ body:
     attributes:
       label: Sensitive-data check
       options:
-        - label: "涓嶈鎻愪氦 API Key, access tokens, credentials, or other secrets."
+        - label: "不要提交 API Key、access tokens、credentials 或其他 secrets。"
           required: true
         - label: "I removed .local databases, identity/payment data, and private itinerary data."
           required: true

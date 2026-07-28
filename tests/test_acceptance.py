@@ -313,9 +313,9 @@ def test_github_templates_exist_and_warn_against_sensitive_data():
         PROJECT_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
     ).read_text(encoding="utf-8")
 
-    assert "涓嶈鎻愪氦 API Key" in bug
+    assert "不要提交 API Key" in bug
     assert "provider" in bug
-    assert "椋庨櫓" in feature
+    assert "风险影响" in feature
     assert "blank_issues_enabled: false" in config
     assert "SECURITY.md" in config
     assert "uv run pytest -q" in pull_request
