@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import json
 import logging
+import ntpath
 import os
 import re
 import shutil
@@ -39,8 +40,7 @@ def _windows_system_directory() -> Path:
 
 def _trusted_windows_command_processor() -> str:
     """只返回 Win32 API 定位的 cmd.exe，环境变量仅用于诊断。"""
-    command_processor = _windows_system_directory() / "cmd.exe"
-    trusted_path = str(command_processor)
+    trusted_path = ntpath.join(str(_windows_system_directory()), "cmd.exe")
     comspec = os.environ.get("COMSPEC")
     if comspec and os.path.normcase(os.path.realpath(comspec)) != os.path.normcase(
         os.path.realpath(trusted_path)
@@ -195,7 +195,7 @@ class FlyAICliProvider:
 
         try:
             taskkill = await asyncio.create_subprocess_exec(
-                str(_windows_system_directory() / "taskkill.exe"),
+                ntpath.join(str(_windows_system_directory()), "taskkill.exe"),
                 "/PID",
                 str(process.pid),
                 "/T",
