@@ -10,3 +10,4 @@ __pycache__/
 *.pyc
 .superpowers/
 handoff/
+.worktrees/
