@@ -254,3 +254,19 @@ async def test_prepurchase_verification_performs_fresh_provider_call(
     assert result.old_price_cny == Decimal(700)
     assert result.current_price_cny == Decimal(680)
     assert result.price_change_cny == Decimal(-20)
+
+
+def test_open_source_governance_files_are_present_and_safe():
+    license_text = (PROJECT_ROOT / "LICENSE").read_text(encoding="utf-8")
+    contributing = (PROJECT_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    security = (PROJECT_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    conduct = (PROJECT_ROOT / "CODE_OF_CONDUCT.md").read_text(encoding="utf-8")
+
+    assert "MIT License" in license_text
+    assert "Copyright (c) 2026 flight-deals-mcp contributors" in license_text
+    assert "uv run pytest -q" in contributing
+    assert "uv run ruff check ." in contributing
+    assert "GitHub Security Advisory" in security
+    assert "不要在公开 Issue" in security
+    assert "Contributor Covenant" in conduct
+    assert "2.1" in conduct
