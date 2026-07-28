@@ -38,6 +38,12 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/flight_deals_mcp"]
 
+[tool.hatch.build.targets.sdist]
+exclude = [
+  "/HANDOFF.md",
+  "/.superpowers",
+]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
