@@ -1,5 +1,21 @@
 # 国内低价航班路线发现 MCP
 
+> A local MCP server for discovering and re-verifying domestic flight options in mainland China.
+
+> [!WARNING]
+> This project remains an MVP and has not passed production acceptance. Re-verify prices,
+> availability, one-adult applicability, and fare rules immediately before purchase.
+
+## 导航
+
+- [功能与限制](#features-and-limitations)
+- [快速开始](#quick-start)
+- [MCP 客户端配置](#mcp-client-configuration)
+- [使用方式](#usage)
+- [测试与构建](#testing-and-builds)
+- [安全与隐私](#security-and-privacy)
+- [贡献与许可证](#contributing-and-license)
+
 这是一个本地运行的 Python MCP Server，用来比较中国大陆境内航班方案。你可以让
 支持 MCP 的 AI 客户端搜索低价路线，再在准备购买时重新核验价格和可售状态。
 
@@ -37,6 +53,8 @@ MVP 实际支持的出发/目的城市以随包静态表
 确认，扩展策略未覆盖，因此**未通过生产验收**。状态矩阵见
 `docs\acceptance\manual-route-matrix.md`。
 
+<a id="features-and-limitations"></a>
+
 ## 它会尝试哪些策略
 
 - **直飞/官方联程**：低风险基准，以数据源返回的完整报价为准。
@@ -51,6 +69,8 @@ MVP 实际支持的出发/目的城市以随包静态表
 任何扩展策略都只是候选。`coverage.completed`、`coverage.failed` 和
 `coverage.skipped` 会说明实际完成、失败和跳过了哪些搜索；部分结果不等于覆盖了
 整个市场。
+
+<a id="quick-start"></a>
 
 ## Windows PowerShell 安装
 
@@ -74,14 +94,13 @@ npm --version
 进入项目目录并创建环境：
 
 ```powershell
-Set-Location 'D:\董鹏超\flight-deals-mcp'
+Set-Location '<project-dir>'
+$uv = (Get-Command uv).Source
 uv sync
 ```
 
-本文后续可直接复制的配置使用当前机器真实路径
-`D:\董鹏超\flight-deals-mcp` 和
-`C:\Users\Administrator\.local\bin\uv.exe`。移动项目或换一台电脑后，请用
-`(Get-Command uv).Source` 查询 uv，并把所有绝对路径替换成新位置。
+本文中的 `<project-dir>` 和 `<path-to-uv>` 都是需要替换的占位符。移动项目或换一台
+电脑后，请运行 `(Get-Command uv).Source`，并把输出填入客户端配置的 `command`。
 
 ### 2. 安装并配置官方 FlyAI CLI
 
@@ -145,6 +164,8 @@ uv run flight-deals-mcp
 这是 `stdio` Server，启动后安静等待 MCP 客户端发送协议消息是正常现象。不要在同一
 终端向它输入普通聊天文字；按 `Ctrl+C` 可停止。
 
+<a id="mcp-client-configuration"></a>
+
 ## Codex stdio 配置
 
 Codex 使用 CLI 注册 MCP，或读取 `config.toml` 的 `[mcp_servers.<id>]`，不使用
@@ -155,7 +176,8 @@ Claude Desktop 风格的 `mcpServers` JSON。
 在 PowerShell 中运行以下完整命令：
 
 ```powershell
-codex mcp add flight-deals --env FLIGHT_PROVIDER_MODE=official_cli -- 'C:\Users\Administrator\.local\bin\uv.exe' --directory 'D:\董鹏超\flight-deals-mcp' run flight-deals-mcp
+$uv = (Get-Command uv).Source
+codex mcp add flight-deals --env FLIGHT_PROVIDER_MODE=official_cli -- $uv --directory '<project-dir>' run flight-deals-mcp
 ```
 
 这里让 `uv --directory` 把 Server 工作目录固定到项目目录。正式 Key 应先通过
@@ -167,9 +189,9 @@ codex mcp add flight-deals --env FLIGHT_PROVIDER_MODE=official_cli -- 'C:\Users\
 
 ```toml
 [mcp_servers.flight-deals]
-command = 'C:\Users\Administrator\.local\bin\uv.exe'
-args = ["run", "flight-deals-mcp"]
-cwd = 'D:\董鹏超\flight-deals-mcp'
+command = '<path-to-uv>'
+args = ["--directory", '<project-dir>', "run", "flight-deals-mcp"]
+cwd = '<project-dir>'
 startup_timeout_sec = 90
 tool_timeout_sec = 90
 
@@ -190,10 +212,10 @@ FLIGHT_PROVIDER_MODE = "official_cli"
 {
   "mcpServers": {
     "flight-deals": {
-      "command": "C:\\Users\\Administrator\\.local\\bin\\uv.exe",
+      "command": "<path-to-uv>",
       "args": [
         "--directory",
-        "D:\\董鹏超\\flight-deals-mcp",
+        "<project-dir>",
         "run",
         "flight-deals-mcp"
       ],
@@ -213,6 +235,10 @@ Codex 不使用上述 JSON；Codex 请使用前一节的 CLI 或 TOML。其他�
 ```
 
 保存配置后完全退出并重启 MCP 客户端。客户端应只发现两个工具。
+Windows MCP 子进程必须能解析 `uv.exe`、`node.exe` 和 `flyai.cmd`；请确认这些可执行文件
+均可从客户端进程的 `PATH` 找到。
+
+<a id="usage"></a>
 
 ## 推荐使用方式
 
@@ -237,8 +263,8 @@ HTTPS 购买链接，确认报价适用于 1 名成人，并核对航班、日�
 - 搜索快照使用 SQLite，默认写到**进程工作目录**下的
   `.local\flight-deals.db`。
 - 上面的 Codex TOML 通过 `cwd`、CLI/JSON 通过
-  `uv --directory D:\董鹏超\flight-deals-mcp` 固定工作目录，因此当前缓存位置为
-  `D:\董鹏超\flight-deals-mcp\.local\flight-deals.db`。
+  `uv --directory <project-dir>` 固定工作目录，因此当前缓存位置为
+  `<project-dir>\.local\flight-deals.db`。
 - 普通搜索缓存默认有效 5 分钟；过期快照只用于购买前核验时定位旧方案和比较变化，
   当前报价仍会重新查询。
 
@@ -286,6 +312,8 @@ MCP 客户端通常只在启动 Server 时读取 `env`。保存 TOML/JSON 或修
 先停止所有正在使用本项目的 MCP Server。缓存只是短时搜索快照；需要重置时，可先
 备份再删除项目下的 `.local\flight-deals.db`，下次启动会自动重建。
 
+<a id="testing-and-builds"></a>
+
 ## 测试与构建
 
 在项目根目录运行：
@@ -306,6 +334,8 @@ uv run pytest tests/test_acceptance.py -v
 `docs\acceptance\manual-route-matrix.md`。自动化命令和单条烟雾测试通过不表示
 24 条路线已经完成人工核对，也不表示已通过生产验收。
 
+<a id="security-and-privacy"></a>
+
 ## 安全与隐私
 
 - Key 只通过环境变量或本地安全配置注入，不写入源码、测试、日志或 MCP 输出。
@@ -316,3 +346,13 @@ uv run pytest tests/test_acceptance.py -v
 - 不绕过验证码、登录、限流或平台访问控制。
 - 默认只使用本地 `stdio`，不监听公网端口。
 - 分享日志或缓存前先检查路线、日期、链接和上游错误信息是否会暴露个人行程或凭据。
+
+<a id="contributing-and-license"></a>
+
+## 贡献与许可证
+
+欢迎通过 Issue 和 Pull Request 改进项目。提交前请阅读
+[贡献指南](CONTRIBUTING.md)；安全问题请按[安全政策](SECURITY.md)私下报告，并遵守
+[社区行为准则](CODE_OF_CONDUCT.md)。
+
+本项目采用 [MIT License](LICENSE)。

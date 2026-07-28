@@ -91,16 +91,21 @@ def _fenced_blocks(markdown: str, language: str) -> list[str]:
     return re.findall(rf"```{language}\s*\n(.*?)\n```", markdown, flags=re.DOTALL)
 
 
-def test_readme_has_valid_codex_toml_with_real_paths_and_safe_timeouts():
+def test_readme_has_valid_portable_codex_toml_with_safe_timeouts():
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     blocks = _fenced_blocks(readme, "toml")
 
     assert len(blocks) == 1
     config = tomllib.loads(blocks[0])
     server = config["mcp_servers"]["flight-deals"]
-    assert server["command"] == r"C:\Users\Administrator\.local\bin\uv.exe"
-    assert server["cwd"] == r"D:\董鹏超\flight-deals-mcp"
-    assert server["args"] == ["run", "flight-deals-mcp"]
+    assert server["command"] == "<path-to-uv>"
+    assert server["cwd"] == "<project-dir>"
+    assert server["args"] == [
+        "--directory",
+        "<project-dir>",
+        "run",
+        "flight-deals-mcp",
+    ]
     assert server["startup_timeout_sec"] > 60
     assert server["tool_timeout_sec"] > 60
     assert server["env"] == {"FLIGHT_PROVIDER_MODE": "official_cli"}
@@ -270,3 +275,25 @@ def test_open_source_governance_files_are_present_and_safe():
     assert "不要在公开 Issue" in security
     assert "Contributor Covenant" in conduct
     assert "2.1" in conduct
+
+
+def test_readme_is_portable_and_links_open_source_policies():
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "A local MCP server for discovering" in readme
+    assert r"D:\董鹏超\flight-deals-mcp" not in readme
+    assert "C:\\Users\\Administrator" not in readme
+    assert "[MIT License](LICENSE)" in readme
+    assert "[贡献指南](CONTRIBUTING.md)" in readme
+    assert "[安全政策](SECURITY.md)" in readme
+
+
+def test_pyproject_exposes_public_package_metadata():
+    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+
+    assert project["readme"] == "README.md"
+    assert project["license"] == {"file": "LICENSE"}
+    assert "mcp" in project["keywords"]
+    assert "Programming Language :: Python :: 3.12" in project["classifiers"]
+    assert "License :: OSI Approved :: MIT License" in project["classifiers"]
+    assert "urls" not in project

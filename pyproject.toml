@@ -2,6 +2,17 @@
 name = "flight-deals-mcp"
 version = "0.1.0"
 description = "面向 AI 的中国大陆国内低价航班路线发现 MCP"
+readme = "README.md"
+license = { file = "LICENSE" }
+keywords = ["mcp", "flight-search", "travel", "china", "fastmcp"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Internet",
+]
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "aiosqlite>=0.21,<1",
