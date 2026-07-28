@@ -404,7 +404,7 @@ def test_ci_runs_cross_platform_checks_without_secrets():
     assert [step["uses"] for step in steps if "uses" in step] == [
         "actions/checkout@v6",
         "actions/setup-python@v6",
-        "astral-sh/setup-uv@v8",
+        "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b",
     ]
     assert steps[1]["with"]["python-version"] == "3.12"
     assert [step["run"] for step in steps if "run" in step] == [
@@ -417,7 +417,10 @@ def test_ci_runs_cross_platform_checks_without_secrets():
     assert "windows-latest" in workflow
     assert "actions/checkout@v6" in workflow
     assert "actions/setup-python@v6" in workflow
-    assert "astral-sh/setup-uv@v8" in workflow
+    assert (
+        "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
+        in workflow
+    )
     assert 'python-version: "3.12"' in workflow
     assert "uv sync --locked --dev" in workflow
     assert "uv run ruff check ." in workflow

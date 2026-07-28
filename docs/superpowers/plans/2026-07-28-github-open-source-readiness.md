@@ -20,7 +20,7 @@
 - Because `git remote -v` is empty, omit absolute `project.urls` until a real GitHub URL exists.
 - Preserve the pre-existing untracked file `docs/codex-timeout-troubleshooting.md`; do not stage or commit it.
 - CI must remain offline with respect to FlyAI at test time and must not require repository secrets.
-- Use current official action major versions verified on 2026-07-28: `actions/checkout@v6`, `actions/setup-python@v6`, and `astral-sh/setup-uv@v8`.
+- Use current official action versions verified on 2026-07-28: `actions/checkout@v6`, `actions/setup-python@v6`, and `astral-sh/setup-uv` pinned to the `v8.1.0` commit (`08807647e7069bb48b6ef5acd8ec9567f424441b`).
 
 ---
 
@@ -506,7 +506,10 @@ def test_ci_runs_cross_platform_checks_without_secrets():
     assert "windows-latest" in workflow
     assert "actions/checkout@v6" in workflow
     assert "actions/setup-python@v6" in workflow
-    assert "astral-sh/setup-uv@v8" in workflow
+    assert (
+        "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
+        in workflow
+    )
     assert 'python-version: "3.12"' in workflow
     assert "uv sync --locked --dev" in workflow
     assert "uv run ruff check ." in workflow
@@ -558,7 +561,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@v8
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           enable-cache: true
       - name: Install locked dependencies
