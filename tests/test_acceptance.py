@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+import yaml
 from mcp.shared.memory import create_connected_server_and_client_session
 from pydantic import ValidationError
 
@@ -289,7 +290,11 @@ def test_readme_is_portable_and_links_open_source_policies():
 
 
 def test_pyproject_exposes_public_package_metadata():
-    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    configuration = tomllib.loads(
+        (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    project = configuration["project"]
+    sdist_exclude = configuration["tool"]["hatch"]["build"]["targets"]["sdist"]["exclude"]
 
     assert project["readme"] == "README.md"
     assert project["license"] == {"file": "LICENSE"}
@@ -297,6 +302,12 @@ def test_pyproject_exposes_public_package_metadata():
     assert "Programming Language :: Python :: 3.12" in project["classifiers"]
     assert "License :: OSI Approved :: MIT License" in project["classifiers"]
     assert "urls" not in project
+    assert {
+        "/HANDOFF.md",
+        "/.superpowers",
+        "/docs/superpowers",
+        "/docs/reviews",
+    } <= set(sdist_exclude)
 
 
 def test_github_templates_exist_and_warn_against_sensitive_data():
@@ -312,12 +323,66 @@ def test_github_templates_exist_and_warn_against_sensitive_data():
     pull_request = (
         PROJECT_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
     ).read_text(encoding="utf-8")
+    bug_data = yaml.safe_load(bug)
+    feature_data = yaml.safe_load(feature)
+    config_data = yaml.safe_load(config)
 
     assert "不要提交 API Key" in bug
     assert "provider" in bug
     assert "风险影响" in feature
     assert "blank_issues_enabled: false" in config
     assert "SECURITY.md" in config
+    assert [(item.get("id"), item["type"]) for item in bug_data["body"]] == [
+        (None, "markdown"),
+        ("summary", "textarea"),
+        ("reproduction", "textarea"),
+        ("expected", "textarea"),
+        ("os", "input"),
+        ("python", "input"),
+        ("uv", "input"),
+        ("node", "input"),
+        ("flyai_cli", "input"),
+        ("mcp_client", "input"),
+        ("provider_mode", "dropdown"),
+        ("redacted_logs", "textarea"),
+        ("sensitive_data", "checkboxes"),
+    ]
+    bug_fields = {item["id"]: item for item in bug_data["body"] if "id" in item}
+    assert {
+        field_id
+        for field_id, field in bug_fields.items()
+        if field.get("validations", {}).get("required") is True
+    } == {
+        "summary",
+        "reproduction",
+        "expected",
+        "os",
+        "python",
+        "uv",
+        "node",
+        "flyai_cli",
+        "mcp_client",
+        "provider_mode",
+    }
+    assert all(
+        option["required"] is True
+        for option in bug_fields["sensitive_data"]["attributes"]["options"]
+    )
+    assert [(item.get("id"), item["type"]) for item in feature_data["body"]] == [
+        (None, "markdown"),
+        ("use_case", "textarea"),
+        ("proposal", "textarea"),
+        ("alternatives", "textarea"),
+        ("compatibility", "textarea"),
+        ("risk", "textarea"),
+    ]
+    assert all(
+        item["validations"]["required"] is True
+        for item in feature_data["body"]
+        if "id" in item
+    )
+    assert config_data["blank_issues_enabled"] is False
+    assert config_data["contact_links"][0]["url"] == "../../security/advisories/new"
     assert "uv run pytest -q" in pull_request
     assert "uv run ruff check ." in pull_request
 
@@ -326,7 +391,28 @@ def test_ci_runs_cross_platform_checks_without_secrets():
     workflow = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(
         encoding="utf-8"
     )
+    workflow_data = yaml.safe_load(workflow)
+    quality = workflow_data["jobs"]["quality"]
+    steps = quality["steps"]
 
+    assert set(workflow_data["jobs"]) == {"quality"}
+    assert quality["runs-on"] == "${{ matrix.os }}"
+    assert quality["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"os": ["ubuntu-latest", "windows-latest"]},
+    }
+    assert [step["uses"] for step in steps if "uses" in step] == [
+        "actions/checkout@v6",
+        "actions/setup-python@v6",
+        "astral-sh/setup-uv@v8",
+    ]
+    assert steps[1]["with"]["python-version"] == "3.12"
+    assert [step["run"] for step in steps if "run" in step] == [
+        "uv sync --locked --dev",
+        "uv run ruff check .",
+        "uv run pytest -q",
+        "uv build",
+    ]
     assert "ubuntu-latest" in workflow
     assert "windows-latest" in workflow
     assert "actions/checkout@v6" in workflow

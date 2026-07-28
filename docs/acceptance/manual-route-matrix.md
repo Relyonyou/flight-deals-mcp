@@ -15,14 +15,19 @@
 
 ## 复现步骤
 
-1. 配置正式 Key：lyai.cmd config set FLYAI_API_KEY ...
+1. 配置正式 Key：
+
+```powershell
+flyai.cmd config set FLYAI_API_KEY 你的正式Key
+```
+
 2. 运行批次脚本或按行调用搜索/核验工具。
 3. 人工打开购买链接，确认单成人价与航段；不要下单。
-4. 扩展策略需另开 date_flex_days=1 / alanced 全量搜索再补记。
+4. 扩展策略需另开 date_flex_days=1 / balanced 全量搜索再补记。
 
-`powershell
+```powershell
 uv run python scripts/smoke_matrix_batch.py
-`
+```
 
 ## 状态矩阵
 
