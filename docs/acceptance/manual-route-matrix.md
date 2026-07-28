@@ -9,19 +9,25 @@
 截至 2026-07-28：正式 Key + official_cli 下，**24/24** 行已完成基准搜索 +
 购买前核验 + HTTPS 短链可达（均为 baseline-only，未覆盖日期浮动/自拼/隐藏城市等扩展策略）。
 登录后购买页与单成人适用性仍未人工确认，因此状态均为“部分执行”，**生产验收仍未通过**。
+登录后购买页、单成人价格适用性与扩展策略的人工验收仍待执行。
 
 合并证据：.local/smoke-matrix-all.json（本机产物，不入库）。
 
 ## 复现步骤
 
-1. 配置正式 Key：lyai.cmd config set FLYAI_API_KEY ...
+1. 配置正式 Key：
+
+```powershell
+flyai.cmd config set FLYAI_API_KEY 你的正式Key
+```
+
 2. 运行批次脚本或按行调用搜索/核验工具。
 3. 人工打开购买链接，确认单成人价与航段；不要下单。
-4. 扩展策略需另开 date_flex_days=1 / alanced 全量搜索再补记。
+4. 扩展策略需另开 date_flex_days=1 / balanced 全量搜索再补记。
 
-`powershell
+```powershell
 uv run python scripts/smoke_matrix_batch.py
-`
+```
 
 ## 状态矩阵
 

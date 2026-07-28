@@ -1,0 +1,91 @@
+name: Bug report
+description: Report a reproducible problem in this MVP. Do not include sensitive data.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve this MVP. Please provide only redacted, non-sensitive details.
+        Security vulnerabilities must be reported privately according to SECURITY.md, not in a public issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem summary
+      description: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Provide minimal steps without credentials, private routes, or personal data.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+    validations:
+      required: true
+  - type: input
+    id: uv
+    attributes:
+      label: uv version
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+    validations:
+      required: true
+  - type: input
+    id: flyai_cli
+    attributes:
+      label: FlyAI CLI version
+    validations:
+      required: true
+  - type: input
+    id: mcp_client
+    attributes:
+      label: MCP client and version
+    validations:
+      required: true
+  - type: dropdown
+    id: provider_mode
+    attributes:
+      label: provider mode
+      options:
+        - official_cli
+        - direct_mcp
+        - other or unknown
+    validations:
+      required: true
+  - type: textarea
+    id: redacted_logs
+    attributes:
+      label: Redacted logs (optional)
+      description: Remove credentials, API keys, cache databases, identity/payment data, and private itinerary data.
+  - type: checkboxes
+    id: sensitive_data
+    attributes:
+      label: Sensitive-data check
+      options:
+        - label: "不要提交 API Key、access tokens、credentials 或其他 secrets。"
+          required: true
+        - label: "I removed .local databases, identity/payment data, and private itinerary data."
+          required: true

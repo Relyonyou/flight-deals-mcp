@@ -446,12 +446,12 @@ async def test_timeout_returns_finished_results_and_marks_unfinished_coverage(
         }
     )
     provider.delays[_query_key(baseline_query)] = 0.001
-    provider.delays[_query_key(hidden_query)] = 0.2
+    provider.delays[_query_key(hidden_query)] = 1
     service = _service(
         provider,
         StaticGenerator(hidden=[hidden_query]),
         SearchCache(tmp_path / "cache.db"),
-        timeout_seconds=0.08,
+        timeout_seconds=0.5,
     )
 
     result = await service.find(_request(preference=RiskPreference.EXPLORATORY))
