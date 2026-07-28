@@ -320,3 +320,22 @@ def test_github_templates_exist_and_warn_against_sensitive_data():
     assert "SECURITY.md" in config
     assert "uv run pytest -q" in pull_request
     assert "uv run ruff check ." in pull_request
+
+
+def test_ci_runs_cross_platform_checks_without_secrets():
+    workflow = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "ubuntu-latest" in workflow
+    assert "windows-latest" in workflow
+    assert "actions/checkout@v6" in workflow
+    assert "actions/setup-python@v6" in workflow
+    assert "astral-sh/setup-uv@v8" in workflow
+    assert 'python-version: "3.12"' in workflow
+    assert "uv sync --locked --dev" in workflow
+    assert "uv run ruff check ." in workflow
+    assert "uv run pytest -q" in workflow
+    assert "uv build" in workflow
+    assert "secrets." not in workflow
+    assert "FLYAI_API_KEY" not in workflow
