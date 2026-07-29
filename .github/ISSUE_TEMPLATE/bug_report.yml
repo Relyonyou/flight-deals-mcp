@@ -1,0 +1,94 @@
+name: Bug report
+description: 报告可复现的缺陷（MVP，尚未生产验收）
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本项目仍是 MVP，尚未通过生产验收。提交前请脱敏。
+        **不要提交 API Key**、`.local` 数据库、身份/支付信息或未脱敏行程日志。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题摘要
+      description: 一句话描述现象。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 尽量给出可复现步骤；可包含已脱敏的工具参数。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: 例如 Windows 11 / Ubuntu 22.04
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python 版本
+      placeholder: 例如 3.12.13
+    validations:
+      required: true
+  - type: input
+    id: uv
+    attributes:
+      label: uv 版本
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js 版本
+    validations:
+      required: true
+  - type: input
+    id: flyai_cli
+    attributes:
+      label: FlyAI CLI 版本
+      placeholder: 例如 @fly-ai/flyai-cli@1.0.16
+    validations:
+      required: true
+  - type: input
+    id: mcp_client
+    attributes:
+      label: MCP 客户端
+      placeholder: 例如 Codex / Claude Desktop / 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: provider 模式
+      options:
+        - official_cli
+        - direct_mcp
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 已脱敏日志（可选）
+      description: 删除 Key、姓名、证件、完整购买链接查询串等敏感内容后再粘贴。
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 不要提交 API Key；本报告已确认不含密钥。
+          required: true
+        - label: 已移除 `.local` 数据库、身份/支付数据与未脱敏私密行程。
+          required: true

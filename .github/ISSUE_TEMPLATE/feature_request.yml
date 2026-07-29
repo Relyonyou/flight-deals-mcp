@@ -1,0 +1,43 @@
+name: Feature request
+description: 提议新能力或改进（需评估风险与兼容性）
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请说明使用场景与风险影响。涉及隐藏城市、自拼中转、核验语义或上游访问控制的改动会被严格审查。
+  - type: textarea
+    id: use_case
+    attributes:
+      label: 使用场景
+      description: 谁在什么情况下需要这个能力？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 现有工具/配置能否部分满足？尝试过哪些绕过？
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: 兼容性影响
+      description: 是否改变 MCP 工具签名、默认策略或缓存语义？
+    validations:
+      required: true
+  - type: textarea
+    id: risk
+    attributes:
+      label: 风险影响
+      description: 是否影响隐藏城市、自拼中转、购买前核验、隐私或上游访问控制？
+    validations:
+      required: true

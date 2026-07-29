@@ -91,29 +91,67 @@ def _fenced_blocks(markdown: str, language: str) -> list[str]:
     return re.findall(rf"```{language}\s*\n(.*?)\n```", markdown, flags=re.DOTALL)
 
 
-def test_readme_has_valid_codex_toml_with_real_paths_and_safe_timeouts():
+def test_readme_has_valid_codex_toml_with_portable_paths_and_safe_timeouts():
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     blocks = _fenced_blocks(readme, "toml")
 
     assert len(blocks) == 1
     config = tomllib.loads(blocks[0])
     server = config["mcp_servers"]["flight-deals"]
-    assert server["command"] == r"C:\Users\Administrator\.local\bin\uv.exe"
-    assert server["cwd"] == r"D:\董鹏超\flight-deals-mcp"
-    assert server["args"] == ["run", "flight-deals-mcp"]
+    assert "<uv绝对路径>" in server["command"] or "<project-dir>" in str(server["command"])
+    assert server["cwd"] == "<MCP存放路径>"
+    assert "flight-deals-mcp" in server["args"]
     assert server["startup_timeout_sec"] > 60
     assert server["tool_timeout_sec"] > 60
-    assert server["env"] == {"FLIGHT_PROVIDER_MODE": "official_cli"}
+    assert server["env"]["FLIGHT_PROVIDER_MODE"] == "official_cli"
 
 
 def test_readme_generic_client_json_is_valid_and_not_described_as_codex_config():
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-    blocks = _fenced_blocks(readme, "json")
+    payloads = [json.loads(block) for block in _fenced_blocks(readme, "json")]
+    mcp_payloads = [payload for payload in payloads if "mcpServers" in payload]
 
-    assert blocks
-    for block in blocks:
-        assert "mcpServers" in json.loads(block)
+    assert len(mcp_payloads) == 1
     assert "Codex 不使用上述 JSON" in readme
+
+
+def test_readme_documents_search_and_verification_tool_arguments():
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    payloads = [json.loads(block) for block in _fenced_blocks(readme, "json")]
+    search_fields = {
+        "origin_city",
+        "destination_city",
+        "departure_date",
+        "date_flex_days",
+        "checked_baggage",
+        "max_duration_hours",
+        "risk_preference",
+    }
+
+    search_example = next(payload for payload in payloads if set(payload) == search_fields)
+    verify_example = next(
+        payload for payload in payloads if set(payload) == {"search_id", "option_id"}
+    )
+
+    assert search_example == {
+        "origin_city": "北京",
+        "destination_city": "杭州",
+        "departure_date": "2026-08-12",
+        "date_flex_days": 0,
+        "checked_baggage": False,
+        "max_duration_hours": 10,
+        "risk_preference": "balanced",
+    }
+    assert verify_example == {
+        "search_id": "00000000-0000-4000-8000-000000000000",
+        "option_id": "example-option-id",
+    }
+    assert "<MCP存放路径>" in readme
+    assert "<项目目录>" not in readme
+    assert "实际调用必须使用 `find_flight_options` 返回的值" in readme
+    assert "示例不代表当前价格、库存或链接有效" in readme
+    assert "隐藏城市必须保留完整风险提示" in readme
+    assert "不适用于托运行李" in readme
 
 
 def test_docs_mark_manual_acceptance_pending_and_provider_paths_accurately():
@@ -127,6 +165,88 @@ def test_docs_mark_manual_acceptance_pending_and_provider_paths_accurately():
     assert "不提供乘客人数参数" in readme
     assert "未通过生产验收" in readme
     assert "人工验收仍待执行" in matrix
+
+
+def test_open_source_governance_files_are_present_and_safe():
+    license_text = (PROJECT_ROOT / "LICENSE").read_text(encoding="utf-8")
+    contributing = (PROJECT_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    security = (PROJECT_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    conduct = (PROJECT_ROOT / "CODE_OF_CONDUCT.md").read_text(encoding="utf-8")
+
+    assert "MIT License" in license_text
+    assert "Copyright (c) 2026 flight-deals-mcp contributors" in license_text
+    assert "uv run pytest -q" in contributing
+    assert "uv run ruff check ." in contributing
+    assert "GitHub Security Advisory" in security
+    assert "不要在公开 Issue" in security
+    assert "Contributor Covenant" in conduct
+    assert "2.1" in conduct
+
+
+def test_readme_is_portable_and_links_open_source_policies():
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "A local MCP server for discovering" in readme
+    assert "D:\\董鹏超\\flight-deals-mcp" not in readme
+    assert "C:\\Users\\Administrator" not in readme
+    assert "[MIT License](LICENSE)" in readme
+    assert "[贡献指南](CONTRIBUTING.md)" in readme
+    assert "[安全政策](SECURITY.md)" in readme
+
+
+def test_pyproject_exposes_public_package_metadata():
+    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]
+
+    assert project["readme"] == "README.md"
+    assert project["license"] == {"file": "LICENSE"}
+    assert "mcp" in project["keywords"]
+    assert "Programming Language :: Python :: 3.12" in project["classifiers"]
+    assert "License :: OSI Approved :: MIT License" in project["classifiers"]
+    assert "urls" not in project
+
+
+def test_github_templates_exist_and_warn_against_sensitive_data():
+    bug = (
+        PROJECT_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
+    ).read_text(encoding="utf-8")
+    feature = (
+        PROJECT_ROOT / ".github" / "ISSUE_TEMPLATE" / "feature_request.yml"
+    ).read_text(encoding="utf-8")
+    config = (
+        PROJECT_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
+    ).read_text(encoding="utf-8")
+    pull_request = (
+        PROJECT_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+    ).read_text(encoding="utf-8")
+
+    assert "不要提交 API Key" in bug
+    assert "provider" in bug
+    assert "风险" in feature
+    assert "blank_issues_enabled: false" in config
+    assert "SECURITY.md" in config
+    assert "uv run pytest -q" in pull_request
+    assert "uv run ruff check ." in pull_request
+
+
+def test_ci_runs_cross_platform_checks_without_secrets():
+    workflow = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "ubuntu-latest" in workflow
+    assert "windows-latest" in workflow
+    assert "actions/checkout@v6" in workflow
+    assert "actions/setup-python@v6" in workflow
+    assert "astral-sh/setup-uv@v8" in workflow
+    assert 'python-version: "3.12"' in workflow
+    assert "uv sync --locked --dev" in workflow
+    assert "uv run ruff check ." in workflow
+    assert "uv run pytest -q" in workflow
+    assert "uv build" in workflow
+    assert "secrets." not in workflow
+    assert "FLYAI_API_KEY" not in workflow
 
 
 def test_search_request_schema_contains_no_identity_booking_or_payment_fields():
